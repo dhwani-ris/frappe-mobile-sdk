@@ -1078,9 +1078,52 @@ void main() {
         adoptedDiffersFromLocal(
           {'doctype': 'X', 'a': '', 'n': 1, 'f': 1, 'modified': 'x'},
           {'a': null, 'n': '1', 'f': true, 'modified': 'y', 'name': 'S'},
+          numericFields: const {'n', 'f'},
         ),
         isFalse,
       );
+    });
+
+    test('v1.6: a text field compares as text — "012" → "12" is an edit', () {
+      expect(adoptedDiffersFromLocal({'code': '12'}, {'code': '012'}), isTrue);
+      expect(adoptedDiffersFromLocal({'code': '1'}, {'code': '1.0'}), isTrue);
+      expect(adoptedDiffersFromLocal({'code': ''}, {'code': null}), isFalse);
+    });
+
+    test('v1.6: an Int field compares by value — 1 vs "1" is equal', () {
+      expect(
+        adoptedDiffersFromLocal(
+          {'age': 1},
+          {'age': '1'},
+          numericFields: const {'age'},
+        ),
+        isFalse,
+      );
+    });
+
+    test('v1.6: child numeric fields come from the child meta', () {
+      final local = {
+        'items': [
+          {'qty': 2, 'code': '012'},
+        ],
+      };
+      final server = {
+        'items': [
+          {'qty': '2.0', 'code': '012'},
+        ],
+      };
+      expect(
+        adoptedDiffersFromLocal(
+          local,
+          server,
+          childNumericFields: const {
+            'items': {'qty'},
+          },
+        ),
+        isFalse,
+      );
+      expect(adoptedDiffersFromLocal(local, server), isTrue,
+          reason: 'without the meta, qty compares as text');
     });
     test('a changed scalar or child value is an edit', () {
       expect(adoptedDiffersFromLocal({'a': 'v2'}, {'a': 'v1'}), isTrue);
@@ -1196,6 +1239,36 @@ void main() {
       expect(row['sync_status'], 'synced');
       expect(row['customer_name'], 'ACME v2');
       expect(await db.query('outbox'), isEmpty);
+    },
+  );
+
+  test(
+    'SDK_ADOPT_TEXT_EDIT_012 (v1.6): a Data field edited "012" → "12" after '
+    'the timeout is sent as a PUT; an Int 1 vs "1" alone would not be',
+    () async {
+      await db.update(
+        'docs__customer',
+        {'sync_attempts': 1, 'customer_name': '12'},
+        where: 'mobile_uuid=?',
+        whereArgs: ['u-c-1'],
+      );
+      final sent = <(String, Map<String, Object?>)>[];
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async {
+          sent.add((m, Map.of(p)));
+          return {'name': 'CUST-G', 'modified': '2026-01-03 00:00:00'};
+        },
+        serverLookupByUuid: (doctype, uuid) async => {
+          'name': 'CUST-G',
+          'modified': '2026-01-02 00:00:00',
+          'customer_name': '012',
+        },
+      );
+      await engine.runOnce();
+      expect(sent.map((e) => e.$1), ['PUT']);
+      expect(sent.single.$2['customer_name'], '12');
     },
   );
 

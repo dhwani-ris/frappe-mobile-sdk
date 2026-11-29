@@ -213,7 +213,7 @@ class PushEngine {
       final dispatched = await _dispatchOnce(row);
       final adoptedOver = dispatched.adoptedOver;
       if (adoptedOver != null &&
-          adoptedDiffersFromLocal(adoptedOver, dispatched.response)) {
+          await _adoptedDiffers(row, adoptedOver, dispatched.response)) {
         await _linkAndSendLocal(row, dispatched.response, mergeAttempted);
         return;
       }
@@ -530,6 +530,26 @@ class PushEngine {
       }
       return null;
     }
+  }
+
+  /// [adoptedDiffersFromLocal] with the numeric fields taken from the
+  /// doctype meta and each child table's meta (SPEC-0030 v1.6).
+  Future<bool> _adoptedDiffers(
+    OutboxRow row,
+    Map<String, Object?> payload,
+    Map<String, dynamic> server,
+  ) async {
+    final meta = await metaResolver(row.doctype);
+    final childMetas = await _childMetasFor(meta);
+    return adoptedDiffersFromLocal(
+      payload,
+      server,
+      numericFields: numericFieldnamesOf(meta),
+      childNumericFields: {
+        for (final e in childMetas.entries)
+          e.key: numericFieldnamesOf(e.value.meta),
+      },
+    );
   }
 
   /// Links the record to the server row it was just adopted into, keeping
@@ -946,20 +966,42 @@ const _adoptCompareSkip = <String>{
   'parenttype',
 };
 
+/// Fieldtypes whose values compare by number. Everything else compares as
+/// text, so "012" → "12" in a Data field is an edit (SPEC-0030 v1.6).
+const _numericFieldtypes = <String>{
+  'Int',
+  'Float',
+  'Currency',
+  'Percent',
+  'Check',
+};
+
+/// The numeric fieldnames of [meta], for [adoptedDiffersFromLocal].
+Set<String> numericFieldnamesOf(DocTypeMeta meta) => {
+  for (final f in meta.fields)
+    if (f.fieldname != null && _numericFieldtypes.contains(f.fieldtype))
+      f.fieldname!,
+};
+
 /// Whether the adopted server doc [server] differs from the local [payload]
 /// (as `PayloadAssembler` built it, so system and local-only columns are
 /// already excluded exactly as the push excludes them). SPEC-0030 v1.4.
 ///
 /// Only keys present in both are compared: a key the server doc lacks cannot
-/// be judged. Child tables compare row by row, in order. Scalars compare
-/// loosely (null and empty are equal, numbers by value, booleans as 0/1), so
-/// a type round-trip is not mistaken for an edit. Erring towards "differs"
+/// be judged. Child tables compare row by row, in order, using
+/// [childNumericFields] for the table's fieldname. Null and empty are equal.
+/// A field in [numericFields] (Int/Float/Currency/Percent/Check per the
+/// doctype meta) compares by value, so `1` and `"1"` match and booleans read
+/// as 0/1. Every other field compares as text (v1.6): parsing text as numbers
+/// judged "012" and "12" equal and lost the edit. Erring towards "differs"
 /// costs one extra PUT; erring the other way loses an edit.
 @visibleForTesting
 bool adoptedDiffersFromLocal(
   Map<String, Object?> payload,
-  Map<String, dynamic> server,
-) {
+  Map<String, dynamic> server, {
+  Set<String> numericFields = const {},
+  Map<String, Set<String>> childNumericFields = const {},
+}) {
   for (final entry in payload.entries) {
     final key = entry.key;
     if (_adoptCompareSkip.contains(key)) continue;
@@ -968,6 +1010,7 @@ bool adoptedDiffersFromLocal(
     final remote = server[key];
     if (local is List) {
       if (remote is! List || remote.length != local.length) return true;
+      final childNumeric = childNumericFields[key] ?? const <String>{};
       for (var i = 0; i < local.length; i++) {
         final l = local[i];
         final r = remote[i];
@@ -975,33 +1018,38 @@ bool adoptedDiffersFromLocal(
           if (adoptedDiffersFromLocal(
             Map<String, Object?>.from(l),
             Map<String, dynamic>.from(r),
+            numericFields: childNumeric,
           )) {
             return true;
           }
-        } else if (!_sameScalar(l, r)) {
+        } else if (!_sameScalar(l, r, numeric: false)) {
           return true;
         }
       }
       continue;
     }
-    if (!_sameScalar(local, remote)) return true;
+    if (!_sameScalar(local, remote, numeric: numericFields.contains(key))) {
+      return true;
+    }
   }
   return false;
 }
 
-bool _sameScalar(Object? a, Object? b) {
+bool _sameScalar(Object? a, Object? b, {required bool numeric}) {
   Object? norm(Object? v) {
     if (v == null) return null;
-    if (v is bool) return v ? 1 : 0;
     if (v is String && v.isEmpty) return null;
+    if (numeric && v is bool) return v ? 1 : 0;
     return v;
   }
 
   final x = norm(a);
   final y = norm(b);
   if (x == null || y == null) return x == y;
-  final nx = x is num ? x : num.tryParse(x.toString());
-  final ny = y is num ? y : num.tryParse(y.toString());
-  if (nx != null && ny != null) return nx == ny;
+  if (numeric) {
+    final nx = x is num ? x : num.tryParse(x.toString());
+    final ny = y is num ? y : num.tryParse(y.toString());
+    if (nx != null && ny != null) return nx == ny;
+  }
   return x.toString() == y.toString();
 }
