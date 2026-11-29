@@ -78,6 +78,14 @@ class ResponseWriteback {
     }
     final serverModified = response['modified'] as String?;
 
+    await _foldPulledCopy(
+      txn: txn,
+      row: row,
+      parentTable: parentTable,
+      childTables: childTablesByFieldname.values,
+      serverName: serverName,
+    );
+
     // Are any other non-done outbox rows pending for this uuid? If so,
     // leave sync_status='dirty' so the next push picks them up — flipping
     // to 'synced' would falsely advertise the doc is in sync with the
@@ -163,5 +171,60 @@ class ResponseWriteback {
     // Outbox holds only owed-to-server work (Invariant 2). Delete the
     // row outright instead of marking it `done`.
     await txn.delete('outbox', where: 'id = ?', whereArgs: [row.id]);
+  }
+
+  /// Makes room for this record to take [serverName].
+  ///
+  /// Another local row may already hold it: a pull on an older SDK gave the
+  /// phone's own ghost commit (an INSERT that timed out but committed) a fresh
+  /// v4 row. Writing [serverName] onto this record would then break the
+  /// unique `server_name` index and fail the push as UNKNOWN on every drain
+  /// (SPEC-0030 v1.1 H1). That other row is a pulled copy of this same server
+  /// record, so when it is clean (synced, nothing queued) it is deleted, with
+  /// its child rows, and this record — the one the surveyor made, which local
+  /// links point at — keeps the server row. A copy with unsent edits of its
+  /// own is never deleted: [LocalServerNameClash] sends this push to
+  /// `conflict` instead.
+  static Future<void> _foldPulledCopy({
+    required Transaction txn,
+    required OutboxRow row,
+    required String parentTable,
+    required Iterable<String> childTables,
+    required String serverName,
+  }) async {
+    final holders = await txn.query(
+      parentTable,
+      columns: ['mobile_uuid', 'sync_status'],
+      where: 'server_name = ? AND mobile_uuid != ?',
+      whereArgs: [serverName, row.mobileUuid],
+      limit: 1,
+    );
+    if (holders.isEmpty) return;
+    final otherUuid = holders.first['mobile_uuid'] as String;
+    final queued = await txn.query(
+      'outbox',
+      columns: ['id'],
+      where: 'doctype = ? AND mobile_uuid = ?',
+      whereArgs: [row.doctype, otherUuid],
+      limit: 1,
+    );
+    if (holders.first['sync_status'] != 'synced' || queued.isNotEmpty) {
+      throw LocalServerNameClash(
+        serverName: serverName,
+        otherMobileUuid: otherUuid,
+      );
+    }
+    await txn.delete(
+      parentTable,
+      where: 'mobile_uuid = ?',
+      whereArgs: [otherUuid],
+    );
+    for (final childTable in childTables) {
+      await txn.delete(
+        childTable,
+        where: 'parent_uuid = ?',
+        whereArgs: [otherUuid],
+      );
+    }
   }
 }

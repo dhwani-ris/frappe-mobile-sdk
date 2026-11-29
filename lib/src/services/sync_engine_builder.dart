@@ -34,7 +34,7 @@ import 'sync_controller.dart';
 /// full doc by name so the write-back has `modified` and child rows (the bare
 /// `get_list` row carries only `name`).
 ///
-/// A [NetworkException] propagates: "could not ask" must not read as "not
+/// A [NetworkException] or a 5xx propagates: "could not ask" must not read as "not
 /// there", or the engine would send the blind repeat POST the check exists to
 /// stop. Any other failure reads as "not found" and the POST proceeds, with
 /// the server's idempotent insert as the backstop.
@@ -68,6 +68,17 @@ Future<Map<String, dynamic>?> lookupServerDocByUuid({
     return await getByName(doctype, name);
   } on NetworkException {
     rethrow;
+  } on FrappeException catch (e) {
+    // A 5xx is "could not ask" too (SPEC-0030 v1.1 M4): propagate it so the
+    // engine backs off instead of POSTing.
+    final status = e.statusCode ?? 0;
+    if (status >= 500 && status < 600) rethrow;
+    // ignore: avoid_print
+    print(
+      'SyncEngineBuilder.serverLookupByUuid: lookup failed for '
+      '$doctype/$mobileUuid — $e',
+    );
+    return null;
   } catch (e, st) {
     // ignore: avoid_print
     print(

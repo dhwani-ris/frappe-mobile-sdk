@@ -167,9 +167,40 @@ class PullApply {
         continue;
       }
 
-      final uuid = existing.isEmpty
-          ? await _uuidForNewRow(txn, parentTable, r['mobile_uuid'], uuidGen)
-          : existing.first['mobile_uuid'] as String;
+      var holdsRow = existing.isNotEmpty;
+      final String uuid;
+      if (holdsRow) {
+        uuid = existing.first['mobile_uuid'] as String;
+      } else {
+        final ghost = await _pendingInsertHolding(
+          txn,
+          parentTable,
+          r['mobile_uuid'],
+        );
+        if (ghost == null) {
+          uuid = await _uuidForNewRow(
+            txn,
+            parentTable,
+            r['mobile_uuid'],
+            uuidGen,
+          );
+        } else {
+          // The phone's own INSERT, committed on the server but never
+          // acknowledged: link it rather than mint a second row (SPEC-0030
+          // v1.1 H1).
+          final takeSnapshot = await _linkGhostCommit(
+            txn: txn,
+            parentTable: parentTable,
+            doctype: parentMeta.name,
+            local: ghost,
+            serverName: serverName,
+            serverModified: r['modified'] as String?,
+          );
+          if (!takeSnapshot) continue;
+          uuid = ghost['mobile_uuid'] as String;
+          holdsRow = true;
+        }
+      }
 
       final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
       final parentRow = <String, Object?>{
@@ -203,7 +234,7 @@ class PullApply {
         }
       }
 
-      if (existing.isEmpty) {
+      if (!holdsRow) {
         await txn.insert(parentTable, parentRow);
       } else {
         await txn.update(
@@ -317,6 +348,122 @@ class PullApply {
         }
       }
     }
+  }
+
+  /// The local row holding the server's `mobile_uuid` when that row has no
+  /// `server_name` — the phone's own INSERT that has not been acknowledged.
+  /// Null when the uuid is empty, unheld, or held by a row the server already
+  /// named (a different record; [_uuidForNewRow] gives the pulled row a v4).
+  static Future<Map<String, Object?>?> _pendingInsertHolding(
+    Transaction txn,
+    String parentTable,
+    Object? serverUuid,
+  ) async {
+    final candidate = serverUuid is String ? serverUuid.trim() : '';
+    if (candidate.isEmpty) return null;
+    final rows = await txn.query(
+      parentTable,
+      columns: ['mobile_uuid', 'server_name', 'local_modified', 'last_attempt_at'],
+      where: 'mobile_uuid = ?',
+      whereArgs: [candidate],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final held = rows.first['server_name'] as String?;
+    return (held == null || held.isEmpty) ? rows.first : null;
+  }
+
+  /// Links the phone's own unacknowledged INSERT ([local]) to the server row
+  /// [serverName] that the pull just found carrying the same `mobile_uuid`.
+  ///
+  /// Its POST timed out but committed (a "ghost commit"). Minting a v4 for
+  /// the pulled row made a second local row for one record, and the push then
+  /// adopted [serverName] into [local], breaking the unique `server_name`
+  /// index for ever (SPEC-0030 v1.1 H1). Three cases, by what the outbox says:
+  ///
+  ///   * an INSERT is `in_flight` right now — only `server_name` is set; the
+  ///     running push concludes it (its lookup or the server's idempotent
+  ///     insert returns this same row). Returns false.
+  ///   * the record was edited after its last dispatch (`local_modified >
+  ///     last_attempt_at`, no dispatch recorded, or a non-INSERT row queued) —
+  ///     the local values are kept, `modified` takes the server's so
+  ///     `check_if_latest` passes, and the INSERT becomes a pending UPDATE of
+  ///     the server row. Returns false.
+  ///   * otherwise what the server holds is what this phone sent — the
+  ///     outbox rows are dropped and the caller overwrites the row with the
+  ///     server snapshot as `synced`. Returns true.
+  static Future<bool> _linkGhostCommit({
+    required Transaction txn,
+    required String parentTable,
+    required String doctype,
+    required Map<String, Object?> local,
+    required String serverName,
+    required String? serverModified,
+  }) async {
+    final uuid = local['mobile_uuid'] as String;
+    final queued = await txn.query(
+      'outbox',
+      columns: ['id', 'operation', 'state'],
+      where: 'doctype = ? AND mobile_uuid = ?',
+      whereArgs: [doctype, uuid],
+    );
+    final inFlight = queued.any((q) => q['state'] == 'in_flight');
+    if (inFlight) {
+      await txn.update(
+        parentTable,
+        <String, Object?>{'server_name': serverName},
+        where: 'mobile_uuid = ?',
+        whereArgs: [uuid],
+      );
+      return false;
+    }
+    bool isInsert(Map<String, Object?> q) =>
+        q['operation'].toString().toUpperCase() == 'INSERT';
+    final lastAttempt = local['last_attempt_at'] as int?;
+    final localModified = local['local_modified'] as int? ?? 0;
+    final editsPending =
+        lastAttempt == null ||
+        localModified > lastAttempt ||
+        queued.any((q) => !isInsert(q));
+    if (!editsPending) {
+      await txn.delete(
+        'outbox',
+        where: 'doctype = ? AND mobile_uuid = ?',
+        whereArgs: [doctype, uuid],
+      );
+      return true;
+    }
+    await txn.update(
+      parentTable,
+      <String, Object?>{
+        'server_name': serverName,
+        'modified': serverModified,
+        'sync_status': 'dirty',
+      },
+      where: 'mobile_uuid = ?',
+      whereArgs: [uuid],
+    );
+    final hasUpdateQueued = queued.any((q) => !isInsert(q));
+    for (final q in queued.where(isInsert)) {
+      if (hasUpdateQueued) {
+        // An UPDATE already carries the edits; the INSERT is now redundant.
+        await txn.delete('outbox', where: 'id = ?', whereArgs: [q['id']]);
+      } else {
+        await txn.update(
+          'outbox',
+          <String, Object?>{
+            'operation': 'UPDATE',
+            'state': 'pending',
+            'error_code': null,
+            'error_message': null,
+            'attempts': 0,
+          },
+          where: 'id = ?',
+          whereArgs: [q['id']],
+        );
+      }
+    }
+    return false;
   }
 
   /// The `mobile_uuid` for a parent row this device has never held.

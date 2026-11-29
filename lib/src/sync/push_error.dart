@@ -126,13 +126,44 @@ class BlockedByUpstream extends PushError {
 /// is implicit.
 class DuplicateEntryError extends PushError {
   final String? existingName;
-  DuplicateEntryError({this.existingName});
+
+  /// True when the server named the `mobile_uuid` key: the record really is
+  /// already there, and if it cannot be linked a re-send hits the same
+  /// refusal. False for any other clash (a naming-series `name` collision on
+  /// a sequential series, for one), where nothing committed and a retry can
+  /// succeed, so the engine keeps it in the transient budget (SPEC-0030 v1.1
+  /// M3). Defaults to false: an unattributed duplicate is not assumed final.
+  final bool namesMobileUuid;
+
+  DuplicateEntryError({this.existingName, this.namesMobileUuid = false});
   @override
   String get message =>
       'DuplicateEntryError'
       '${existingName != null ? ' existing=$existingName' : ''}';
   @override
   ErrorCode toErrorCode() => ErrorCode.UNKNOWN;
+  @override
+  String toString() => message;
+}
+
+/// A push succeeded (or was adopted) as server row [serverName], but another
+/// local row already holds that `server_name` AND has unsent edits of its
+/// own, so the two cannot be folded together automatically. Raised by
+/// `ResponseWriteback`; the engine marks the outbox row `conflict`.
+/// SPEC-0030 v1.1 H1.
+class LocalServerNameClash extends PushError {
+  final String serverName;
+  final String otherMobileUuid;
+  LocalServerNameClash({
+    required this.serverName,
+    required this.otherMobileUuid,
+  });
+  @override
+  String get message =>
+      'Server row $serverName is already held on this device by another '
+      'record with unsent changes ($otherMobileUuid); resolve one of them';
+  @override
+  ErrorCode toErrorCode() => ErrorCode.VALIDATION;
   @override
   String toString() => message;
 }
@@ -392,7 +423,6 @@ final _duplicateMobileUuidKeyPattern = RegExp(
 DuplicateEntryError? _asDuplicateEntry(dynamic body, String message) {
   final excType = body is Map ? body['exc_type']?.toString() : null;
   final haystack = '$message ${body ?? ''}';
-  if (excType == 'DuplicateEntryError') return DuplicateEntryError();
   // Matched narrowly (the key clause or the "must be unique" sentence), not on
   // any mention of mobile_uuid, so a clash on another field whose body happens
   // to carry the uuid is not mistaken for a repeat.
@@ -402,11 +432,14 @@ DuplicateEntryError? _asDuplicateEntry(dynamic body, String message) {
         r'mobile[_ ]uuid must be unique',
         caseSensitive: false,
       ).hasMatch(haystack);
+  if (excType == 'DuplicateEntryError') {
+    return DuplicateEntryError(namesMobileUuid: namesMobileUuid);
+  }
   if (excType == 'UniqueValidationError' && namesMobileUuid) {
-    return DuplicateEntryError();
+    return DuplicateEntryError(namesMobileUuid: true);
   }
   if (excType == null && _duplicateMobileUuidKeyPattern.hasMatch(haystack)) {
-    return DuplicateEntryError();
+    return DuplicateEntryError(namesMobileUuid: true);
   }
   return null;
 }

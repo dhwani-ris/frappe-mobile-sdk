@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frappe_mobile_sdk/src/api/exceptions.dart';
+import 'package:frappe_mobile_sdk/src/sync/pull_apply.dart';
 import 'package:frappe_mobile_sdk/src/sync/push_engine.dart';
 import 'package:frappe_mobile_sdk/src/sync/sync_state_notifier.dart';
 import 'package:frappe_mobile_sdk/src/sync/idempotency_strategy.dart';
@@ -795,19 +796,172 @@ void main() {
   );
 
   test(
-    'SDK_UNRESOLVED_DUPLICATE_FAILS_VALIDATION: no existing row found → '
-    'failed/VALIDATION, outside the auto-retry budget',
+    'SDK_UNRESOLVED_DUPLICATE_FAILS_VALIDATION: a mobile_uuid duplicate with '
+    'no existing row found → failed/VALIDATION, outside the auto-retry budget',
     () async {
       final engine = buildEngine(
         idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
         customMeta: l3Meta,
-        send: (m, p, sn) async => throw DuplicateEntryError(),
+        send: (m, p, sn) async =>
+            throw DuplicateEntryError(namesMobileUuid: true),
         serverLookupByUuid: (doctype, uuid) async => null,
       );
       await engine.runOnce();
       final outRow = await outbox.findById(1);
       expect(outRow!.state, OutboxState.failed);
       expect(outRow.errorCode, ErrorCode.VALIDATION);
+    },
+  );
+
+  test(
+    'SDK_NAME_CLASH_STAYS_TRANSIENT (v1.1 M3): a 409 naming-series clash '
+    'committed nothing, so it stays UNKNOWN and is auto-retried',
+    () async {
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async => throw ApiException('Duplicate', 409, {
+          'exc_type': 'DuplicateEntryError',
+          'exception':
+              "frappe.exceptions.DuplicateEntryError: ('Customer', "
+              "'DA-2026-0042', IntegrityError(1062, \"Duplicate entry "
+              "'DA-2026-0042' for key 'PRIMARY'\"))",
+        }),
+        serverLookupByUuid: (doctype, uuid) async => null,
+      );
+      await engine.runOnce();
+      final outRow = await outbox.findById(1);
+      expect(outRow!.state, OutboxState.failed);
+      expect(outRow.errorCode, ErrorCode.UNKNOWN);
+    },
+  );
+
+  test(
+    'SDK_LOOKUP_5XX_SKIPS_POST (v1.1 M4): a 502/503/504 on the lookup is '
+    '"could not ask", not "not there"',
+    () async {
+      await db.update(
+        'docs__customer',
+        {'sync_attempts': 1},
+        where: 'mobile_uuid=?',
+        whereArgs: ['u-c-1'],
+      );
+      var sendCalls = 0;
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async {
+          sendCalls++;
+          return {'name': 'CUST-dup', 'modified': '2026-01-03 00:00:00'};
+        },
+        serverLookupByUuid: (doctype, uuid) async =>
+            throw ApiException('Bad Gateway', 502),
+      );
+      await engine.runOnce();
+      expect(sendCalls, 0, reason: 'no blind POST behind a gateway error');
+      final outRow = await outbox.findById(1);
+      expect(outRow!.state, OutboxState.failed);
+      expect(outRow.errorCode, ErrorCode.NETWORK);
+    },
+  );
+
+  // ── SPEC-0030 v1.1 H1: push-side adoption meets a pulled row ────────────
+  test(
+    'SDK_ADOPT_THEN_PULL: the push adopts the ghost commit first, then the '
+    'pull of the same row updates it — still one row',
+    () async {
+      await db.update(
+        'docs__customer',
+        {'sync_attempts': 1},
+        where: 'mobile_uuid=?',
+        whereArgs: ['u-c-1'],
+      );
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async => throw StateError('must not POST'),
+        serverLookupByUuid: (doctype, uuid) async => {
+          'name': 'CUST-G',
+          'modified': '2026-01-02 00:00:00',
+        },
+      );
+      await engine.runOnce();
+      await PullApply.applyPage(
+        db: db,
+        parentMeta: l3Meta,
+        parentTable: 'docs__customer',
+        childMetasByFieldname: const {},
+        rows: [
+          {
+            'name': 'CUST-G',
+            'modified': '2026-01-03 00:00:00',
+            'mobile_uuid': 'u-c-1',
+            'customer_name': 'ACME',
+          },
+        ],
+      );
+      final rows = await db.query('docs__customer');
+      expect(rows, hasLength(1));
+      expect(rows.single['server_name'], 'CUST-G');
+      expect(rows.single['modified'], '2026-01-03 00:00:00');
+      expect(await db.query('outbox'), isEmpty);
+    },
+  );
+
+  test(
+    'SDK_ADOPT_MERGES_CLEAN_PULLED_COPY: a clean pulled row already holding '
+    'the server_name is folded into the local record, no index clash',
+    () async {
+      // A field device's older pull minted a v4 for the ghost commit.
+      await db.insert('docs__customer', {
+        'mobile_uuid': 'pulled-v4',
+        'server_name': 'CUST-G',
+        'sync_status': 'synced',
+        'local_modified': 1,
+        'customer_name': 'ACME',
+      });
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async => {
+          'name': 'CUST-G',
+          'modified': '2026-01-02 00:00:00',
+        },
+      );
+      await engine.runOnce();
+      final rows = await db.query('docs__customer');
+      expect(rows, hasLength(1));
+      expect(rows.single['mobile_uuid'], 'u-c-1');
+      expect(rows.single['server_name'], 'CUST-G');
+      expect(rows.single['sync_status'], 'synced');
+      expect(await db.query('outbox'), isEmpty);
+    },
+  );
+
+  test(
+    'SDK_ADOPT_DIRTY_PULLED_COPY_CONFLICTS: a pulled copy with its own '
+    'unsent edits is never deleted; the INSERT goes to conflict with a reason',
+    () async {
+      await db.insert('docs__customer', {
+        'mobile_uuid': 'pulled-v4',
+        'server_name': 'CUST-G',
+        'sync_status': 'dirty',
+        'local_modified': 1,
+        'customer_name': 'ACME edited',
+      });
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async => {
+          'name': 'CUST-G',
+          'modified': '2026-01-02 00:00:00',
+        },
+      );
+      await engine.runOnce();
+      expect(await db.query('docs__customer'), hasLength(2));
+      final outRow = await outbox.findById(1);
+      expect(outRow!.state, OutboxState.conflict);
+      expect(outRow.errorMessage, contains('CUST-G'));
     },
   );
 

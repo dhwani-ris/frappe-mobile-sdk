@@ -81,6 +81,8 @@ void main() {
         }),
       );
       expect(e, isA<DuplicateEntryError>());
+      // v1.1 M3: a PRIMARY-key clash (naming series) committed nothing.
+      expect((e as DuplicateEntryError).namesMobileUuid, isFalse);
     });
 
     test('SDK_MAPS_UNIQUE_MOBILE_UUID_417: UniqueValidationError on mobile_uuid',
@@ -98,6 +100,7 @@ void main() {
         }),
       );
       expect(e, isA<DuplicateEntryError>());
+      expect((e as DuplicateEntryError).namesMobileUuid, isTrue);
     });
 
     test('SDK_MAPS_DUPLICATE_TEXT_FALLBACK: no exc_type, MariaDB text only', () {

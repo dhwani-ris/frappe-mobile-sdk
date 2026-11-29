@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:frappe_mobile_sdk/src/sync/pull_apply.dart';
 import 'package:frappe_mobile_sdk/src/database/schema/parent_schema.dart';
 import 'package:frappe_mobile_sdk/src/database/schema/child_schema.dart';
+import 'package:frappe_mobile_sdk/src/database/schema/system_tables.dart';
 import 'package:frappe_mobile_sdk/src/models/doc_type_meta.dart';
 import 'package:frappe_mobile_sdk/src/models/doc_field.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -181,6 +182,101 @@ void main() {
     )).single;
     expect(pulled['mobile_uuid'], isNot('srv-uuid-7'));
     expect((pulled['mobile_uuid'] as String).length, 36);
+  });
+
+  // ── SPEC-0030 v1.1 H1: the ghost commit ─────────────────────────────────
+  // The phone's own INSERT (uuid X, no server_name) timed out but committed
+  // on the server as SO-G. A pull that runs before the push sees X already
+  // held, and minting a v4 made a SECOND local row for the same record; the
+  // push then adopted SO-G into X and broke the unique server_name index.
+  Future<void> seedPendingInsert({
+    required int localModified,
+    required int? lastAttemptAt,
+    required String outboxState,
+  }) async {
+    for (final s in systemTablesDDL()) {
+      await db.execute(s);
+    }
+    await db.insert('docs__sales_order', {
+      'mobile_uuid': 'x-uuid',
+      'sync_status': 'dirty',
+      'local_modified': localModified,
+      'last_attempt_at': lastAttemptAt,
+      'sync_attempts': 1,
+      'customer': 'LOCAL-CUST',
+    });
+    await db.insert('outbox', {
+      'doctype': 'Sales Order',
+      'mobile_uuid': 'x-uuid',
+      'operation': 'INSERT',
+      'state': outboxState,
+      'created_at': 1,
+      'error_code': outboxState == 'failed' ? 'TIMEOUT' : null,
+      'error_message': outboxState == 'failed' ? 'timed out' : null,
+    });
+  }
+
+  final ghost = <String, dynamic>{
+    'name': 'SO-G',
+    'modified': '2026-11-29 10:00:00',
+    'mobile_uuid': 'x-uuid',
+    'customer': 'SERVER-CUST',
+    'items': const [],
+  };
+
+  test('SDK_PULL_LINKS_GHOST_COMMIT: pending INSERT, then pull of its ghost '
+      'commit → one local row, linked, no outbox row left', () async {
+    await seedPendingInsert(
+      localModified: 1000,
+      lastAttemptAt: 2000,
+      outboxState: 'failed',
+    );
+    await pullOne(ghost);
+    final rows = await db.query('docs__sales_order');
+    expect(rows, hasLength(1), reason: 'never a second row for one record');
+    expect(rows.single['mobile_uuid'], 'x-uuid');
+    expect(rows.single['server_name'], 'SO-G');
+    expect(rows.single['sync_status'], 'synced');
+    expect(rows.single['customer'], 'SERVER-CUST');
+    expect(await db.query('outbox'), isEmpty);
+  });
+
+  test('SDK_PULL_GHOST_WITH_LATER_EDITS_BECOMES_UPDATE: edits after the last '
+      'dispatch are kept and re-queued as an UPDATE of the server row',
+      () async {
+    await seedPendingInsert(
+      localModified: 3000,
+      lastAttemptAt: 2000,
+      outboxState: 'failed',
+    );
+    await pullOne(ghost);
+    final rows = await db.query('docs__sales_order');
+    expect(rows, hasLength(1));
+    expect(rows.single['server_name'], 'SO-G');
+    expect(rows.single['customer'], 'LOCAL-CUST', reason: 'local edit kept');
+    expect(rows.single['modified'], '2026-11-29 10:00:00',
+        reason: 'check_if_latest must pass on the UPDATE');
+    expect(rows.single['sync_status'], 'dirty');
+    final ob = (await db.query('outbox')).single;
+    expect(ob['operation'], 'UPDATE');
+    expect(ob['state'], 'pending');
+    expect(ob['error_code'], isNull);
+  });
+
+  test('SDK_PULL_GHOST_IN_FLIGHT_LINKS_ONLY: an INSERT being pushed right now '
+      'is linked but its outbox row is left to the push', () async {
+    await seedPendingInsert(
+      localModified: 1000,
+      lastAttemptAt: 2000,
+      outboxState: 'in_flight',
+    );
+    await pullOne(ghost);
+    final rows = await db.query('docs__sales_order');
+    expect(rows, hasLength(1));
+    expect(rows.single['server_name'], 'SO-G');
+    final ob = (await db.query('outbox')).single;
+    expect(ob['operation'], 'INSERT');
+    expect(ob['state'], 'in_flight');
   });
 
   test('SDK_PULL_EMPTY_UUID_GETS_V4: empty or missing server uuid → v4',

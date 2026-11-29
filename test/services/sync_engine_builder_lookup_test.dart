@@ -82,6 +82,23 @@ void main() {
       );
     });
 
+    test('v1.1 M4: a 5xx propagates like a network failure', () async {
+      for (final code in [502, 503, 504]) {
+        expect(
+          () => lookupServerDocByUuid(
+            doctype: 'X',
+            mobileUuid: 'u-1',
+            owner: 'a@b',
+            list: (doctype, {filters, orderBy}) async =>
+                throw ApiException('Gateway', code),
+            getByName: (doctype, name) async => const {},
+          ),
+          throwsA(isA<ApiException>()),
+          reason: 'status $code',
+        );
+      }
+    });
+
     test('any other failure reads as "not found" (POST proceeds)', () async {
       final doc = await lookupServerDocByUuid(
         doctype: 'X',

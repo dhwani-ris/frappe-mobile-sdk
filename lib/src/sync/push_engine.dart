@@ -232,18 +232,24 @@ class PushEngine {
     } on BlockedByUpstream catch (e) {
       await outboxDao.markBlocked(row.id, reason: e.message);
     } on DuplicateEntryError catch (e) {
-      // The server says it already holds this record, and the existing row
-      // could not be found to link to (owned by someone else, or not
-      // listable). Re-sending would hit the same refusal, so record it as a
-      // VALIDATION failure, outside the transient auto-retry budget, rather
-      // than UNKNOWN (SPEC-0030 E2-D3).
+      // A duplicate that names mobile_uuid: the server already holds this
+      // record and the existing row could not be found to link to (owned by
+      // someone else, or not listable). Re-sending hits the same refusal, so
+      // it is VALIDATION, outside the auto-retry budget (SPEC-0030 E2-D3).
+      // Any other clash, such as a naming-series `name` collision, committed
+      // nothing and can succeed on a retry, so it stays UNKNOWN (v1.1 M3).
       await outboxDao.markFailed(
         row.id,
-        errorCode: ErrorCode.VALIDATION,
-        errorMessage:
-            'The server already holds this record but it could not be '
-            'linked (${e.message})',
+        errorCode: e.namesMobileUuid ? ErrorCode.VALIDATION : ErrorCode.UNKNOWN,
+        errorMessage: e.namesMobileUuid
+            ? 'The server already holds this record but it could not be '
+                  'linked (${e.message})'
+            : e.message,
       );
+    } on LocalServerNameClash catch (e) {
+      // Adopting the server row would collide with a pulled copy that has
+      // unsent edits of its own. Never delete those edits; surface it.
+      await outboxDao.markConflict(row.id, errorMessage: e.message);
     } on NetworkError catch (e) {
       await outboxDao.markFailed(
         row.id,
@@ -478,6 +484,14 @@ class PushEngine {
       final translated = translateFrappeException(e);
       if (translated is NetworkError || translated is TimeoutError) {
         throw translated;
+      }
+      // A 5xx (502/503/504 from a gateway or a struggling worker) means the
+      // server could not answer, not that the row is absent. Reading it as
+      // "not found" sent the blind POST this check exists to stop
+      // (SPEC-0030 v1.1 M4).
+      final status = e.statusCode ?? 0;
+      if (status >= 500 && status < 600) {
+        throw NetworkError(message: 'lookup failed: ${e.message} ($status)');
       }
       return null;
     }
