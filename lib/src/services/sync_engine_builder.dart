@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../api/client.dart';
+import '../api/exceptions.dart';
 import '../concurrency/concurrency_pool.dart';
 import '../concurrency/device_tier.dart';
 import '../concurrency/write_queue.dart';
@@ -23,6 +24,59 @@ import '../sync/push_engine.dart';
 import '../sync/sync_state.dart';
 import '../sync/sync_state_notifier.dart';
 import 'sync_controller.dart';
+
+/// The L3 idempotency probe behind `PushEngine.serverLookupByUuid`: does the
+/// server already hold the INSERT this device is about to repeat?
+///
+/// SPEC-0030 E1-D3/D4. Filters `mobile_uuid` and, when the signed-in user is
+/// known, `owner`, so a lookup never adopts another user's record that
+/// happens to carry the same uuid. Takes the oldest match, then fetches the
+/// full doc by name so the write-back has `modified` and child rows (the bare
+/// `get_list` row carries only `name`).
+///
+/// A [NetworkException] propagates: "could not ask" must not read as "not
+/// there", or the engine would send the blind repeat POST the check exists to
+/// stop. Any other failure reads as "not found" and the POST proceeds, with
+/// the server's idempotent insert as the backstop.
+@visibleForTesting
+Future<Map<String, dynamic>?> lookupServerDocByUuid({
+  required String doctype,
+  required String mobileUuid,
+  required String? owner,
+  required Future<List<dynamic>> Function(
+    String doctype, {
+    List<List<dynamic>>? filters,
+    String? orderBy,
+  })
+  list,
+  required Future<Map<String, dynamic>> Function(String doctype, String name)
+  getByName,
+}) async {
+  try {
+    final rows = await list(
+      doctype,
+      filters: [
+        ['mobile_uuid', '=', mobileUuid],
+        if (owner != null && owner.isNotEmpty) ['owner', '=', owner],
+      ],
+      orderBy: 'creation asc',
+    );
+    if (rows.isEmpty) return null;
+    final first = rows.first;
+    final name = first is Map ? first['name']?.toString() : null;
+    if (name == null || name.isEmpty) return null;
+    return await getByName(doctype, name);
+  } on NetworkException {
+    rethrow;
+  } catch (e, st) {
+    // ignore: avoid_print
+    print(
+      'SyncEngineBuilder.serverLookupByUuid: lookup failed for '
+      '$doctype/$mobileUuid — $e\n$st',
+    );
+    return null;
+  }
+}
 
 /// Bundle of the engines + façade that `FrappeSDK` stashes after wiring.
 class SyncEnginePack {
@@ -55,6 +109,7 @@ class SyncEngineBuilder {
     applyServerDoc,
     required Future<void> Function(Set<String> doctypes) runPullForDoctypes,
     bool serverHasDedupHook = false,
+    String? Function()? currentUser,
     int? concurrencyOverride,
     SyncStateNotifier? sharedNotifier,
     SchemaReconcilerFn? schemaReconciler,
@@ -110,30 +165,18 @@ class SyncEngineBuilder {
     Future<Map<String, dynamic>?> serverLookupByUuid(
       String doctype,
       String mobileUuid,
-    ) async {
-      try {
-        final list = await client.doctype.list(
-          doctype,
-          filters: [
-            ['mobile_uuid', '=', mobileUuid],
-          ],
-          limitPageLength: 1,
-        );
-        if (list.isEmpty) return null;
-        final first = list.first;
-        if (first is Map) {
-          return Map<String, dynamic>.from(first);
-        }
-        return null;
-      } catch (e, st) {
-        // ignore: avoid_print
-        print(
-          'SyncEngineBuilder.serverLookupByUuid: lookup failed for '
-          '$doctype/$mobileUuid — $e\n$st',
-        );
-        return null;
-      }
-    }
+    ) => lookupServerDocByUuid(
+      doctype: doctype,
+      mobileUuid: mobileUuid,
+      owner: currentUser?.call(),
+      list: (dt, {filters, orderBy}) => client.doctype.list(
+        dt,
+        filters: filters,
+        orderBy: orderBy,
+        limitPageLength: 1,
+      ),
+      getByName: client.doctype.getByName,
+    );
 
     // ----- attachment uploader -----
     Future<Map<String, dynamic>> attachmentUploader(

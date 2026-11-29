@@ -168,7 +168,7 @@ class PullApply {
       }
 
       final uuid = existing.isEmpty
-          ? uuidGen.v4()
+          ? await _uuidForNewRow(txn, parentTable, r['mobile_uuid'], uuidGen)
           : existing.first['mobile_uuid'] as String;
 
       final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
@@ -317,5 +317,32 @@ class PullApply {
         }
       }
     }
+  }
+
+  /// The `mobile_uuid` for a parent row this device has never held.
+  ///
+  /// Takes the server's own `mobile_uuid` when it is non-empty and no local
+  /// row of this doctype already holds it; otherwise a fresh v4, as before.
+  /// A fresh v4 for every pulled row meant the next push of that record sent a
+  /// uuid the server had never seen and overwrote its own (SPEC-0030 D; 1,384
+  /// uuid rewrites on prod). The uniqueness guard matters because the server
+  /// does hold duplicate rows sharing one uuid, and `mobile_uuid` is this
+  /// table's primary key; the second such row keeps getting a v4.
+  static Future<String> _uuidForNewRow(
+    Transaction txn,
+    String parentTable,
+    Object? serverUuid,
+    Uuid uuidGen,
+  ) async {
+    final candidate = serverUuid is String ? serverUuid.trim() : '';
+    if (candidate.isEmpty) return uuidGen.v4();
+    final taken = await txn.query(
+      parentTable,
+      columns: ['mobile_uuid'],
+      where: 'mobile_uuid = ?',
+      whereArgs: [candidate],
+      limit: 1,
+    );
+    return taken.isEmpty ? candidate : uuidGen.v4();
   }
 }

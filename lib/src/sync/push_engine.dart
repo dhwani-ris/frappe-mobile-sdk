@@ -231,6 +231,19 @@ class PushEngine {
       );
     } on BlockedByUpstream catch (e) {
       await outboxDao.markBlocked(row.id, reason: e.message);
+    } on DuplicateEntryError catch (e) {
+      // The server says it already holds this record, and the existing row
+      // could not be found to link to (owned by someone else, or not
+      // listable). Re-sending would hit the same refusal, so record it as a
+      // VALIDATION failure, outside the transient auto-retry budget, rather
+      // than UNKNOWN (SPEC-0030 E2-D3).
+      await outboxDao.markFailed(
+        row.id,
+        errorCode: ErrorCode.VALIDATION,
+        errorMessage:
+            'The server already holds this record but it could not be '
+            'linked (${e.message})',
+      );
     } on NetworkError catch (e) {
       await outboxDao.markFailed(
         row.id,
@@ -344,19 +357,47 @@ class PushEngine {
     final method = _methodFor(row.operation);
     final isInsert = row.operation == OutboxOperation.insert;
 
+    // A previous drain (or the app's own re-queue, or a user Retry) already
+    // dispatched this INSERT and never learned the outcome: no server_name was
+    // written back. Its first attempt in THIS drain is a repeat POST too, so
+    // it gets the same check as an in-drain retry. Before SPEC-0030 E1 the
+    // check ran only for attempt > 0, and every cross-drain repeat POSTed
+    // blind — the source of the duplicate Scheme Applications on prod.
+    final mayRepeatEarlierPost =
+        docRetryCount > 0 && (docServerName == null || docServerName.isEmpty);
+
     Object? lastTransient;
     for (var attempt = 0; attempt <= networkBackoff.length; attempt++) {
-      // L3 pre-retry GET. Only on retries (attempt > 0), only on INSERT,
-      // only when the previous failure was network-class. If the server
-      // already has a row keyed on mobile_uuid the prior POST committed —
-      // adopt that response and stop retrying.
+      // L3 pre-retry GET, INSERT only: before a POST that may repeat one the
+      // server already committed (an in-drain retry after a network-class
+      // failure, or the first attempt of a re-queued row). If the server has
+      // a row keyed on mobile_uuid, adopt it and do not POST again.
+      final mayHaveCommitted = attempt > 0
+          ? (lastTransient is NetworkError || lastTransient is TimeoutError)
+          : mayRepeatEarlierPost;
       if (isInsert &&
-          attempt > 0 &&
+          mayHaveCommitted &&
           decision.level == IdempotencyLevel.preRetryGetCheck &&
-          serverLookupByUuid != null &&
-          (lastTransient is NetworkError || lastTransient is TimeoutError)) {
-        final existing = await serverLookupByUuid!(row.doctype, row.mobileUuid);
-        if (existing != null) return existing;
+          serverLookupByUuid != null) {
+        try {
+          final existing = await _lookupByUuid(row);
+          if (existing != null) return existing;
+        } on NetworkError catch (e) {
+          // The check itself could not reach the server. POSTing anyway is
+          // exactly the blind repeat this check exists to stop, so count the
+          // attempt as transient and back off (SPEC-0030 E1-D4).
+          lastTransient = e;
+          if (attempt < networkBackoff.length) {
+            await Future<void>.delayed(networkBackoff[attempt]);
+          }
+          continue;
+        } on TimeoutError catch (e) {
+          lastTransient = e;
+          if (attempt < networkBackoff.length) {
+            await Future<void>.delayed(networkBackoff[attempt]);
+          }
+          continue;
+        }
       }
 
       try {
@@ -418,10 +459,28 @@ class PushEngine {
     // mobile_uuid lookup if the consumer wired it; otherwise re-raise so
     // the row goes to `failed` and the user can decide.
     if (serverLookupByUuid != null) {
-      final existing = await serverLookupByUuid!(row.doctype, row.mobileUuid);
+      final existing = await _lookupByUuid(row);
       if (existing != null) return existing;
     }
     throw err;
+  }
+
+  /// Runs [serverLookupByUuid], translating a raw [FrappeException] so a
+  /// network-class failure surfaces as [NetworkError] / [TimeoutError] (the
+  /// caller must not treat "could not ask" as "not there"). Any other
+  /// failure — a permission refusal, an unknown field — reads as "not
+  /// found": the POST then proceeds and the server's idempotent insert is the
+  /// backstop (SPEC-0030 §2).
+  Future<Map<String, dynamic>?> _lookupByUuid(OutboxRow row) async {
+    try {
+      return await serverLookupByUuid!(row.doctype, row.mobileUuid);
+    } on FrappeException catch (e) {
+      final translated = translateFrappeException(e);
+      if (translated is NetworkError || translated is TimeoutError) {
+        throw translated;
+      }
+      return null;
+    }
   }
 
   Future<void> _writeBack(OutboxRow row, Map<String, dynamic> response) async {

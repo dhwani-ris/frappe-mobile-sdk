@@ -36,6 +36,17 @@ import '../sync/sync_state_notifier.dart';
 
 /// Main SDK initialization class for easy setup
 class FrappeSDK {
+  /// Whether the server rejects a repeated INSERT itself (an L2
+  /// `before_insert` dedup hook). It does not: this was `true`, on the belief
+  /// that mobile_control installs such a hook, which skipped the L3
+  /// GET-by-mobile_uuid before every repeat POST. A POST that committed after
+  /// the 30 s client timeout was then sent again, which put 767 duplicate
+  /// Scheme Applications on prod (SPEC-0030 E1-D1). With `false`, every
+  /// doctype carrying a `mobile_uuid` field gets the pre-retry check; an
+  /// `autoname=field:mobile_uuid` doctype still picks L1.
+  @visibleForTesting
+  static const bool serverHasDedupHook = false;
+
   final String baseUrl;
   final String? databaseAppName;
 
@@ -338,12 +349,11 @@ class FrappeSDK {
         );
       },
       runPullForDoctypes: _runPullForDoctypesViaController,
-      // mobile_control is a hard SDK dependency (server-side Frappe app
-      // providing JWT auth + mobile_uuid injection + dedup-on-INSERT).
-      // Enabling L2 here lets IdempotencyStrategy short-circuit duplicate
-      // INSERTs after a ghost-success retry instead of falling back to L3
-      // (extra GET-by-mobile_uuid before each retry).
-      serverHasDedupHook: true,
+      // See [serverHasDedupHook]: no server dedup hook exists, so the
+      // engine runs the L3 GET-by-mobile_uuid before any repeat INSERT.
+      serverHasDedupHook: serverHasDedupHook,
+      // Scopes that GET to the signed-in user's own records.
+      currentUser: () => _authService?.currentUserInfo?.email,
       // Closes the SDK meta-cache race: PullEngine reconciles the
       // on-disk schema against the meta it's about to apply, just before
       // each doctype's pull loop runs.

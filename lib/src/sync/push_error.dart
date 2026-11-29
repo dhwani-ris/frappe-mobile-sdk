@@ -301,12 +301,16 @@ PushError translateFrappeException(FrappeException e) {
   if (e is ValidationException) {
     final mismatch = _asTimestampMismatch(e);
     if (mismatch != null) return mismatch;
+    final duplicate = _asDuplicateEntry(e.errors, e.message);
+    if (duplicate != null) return duplicate;
     return ServerRejection(
       status: 417,
       rawBody: jsonEncode(e.errors ?? {'message': e.message}),
     );
   }
   if (e is ApiException) {
+    final duplicate = _asDuplicateEntry(e.details, e.message);
+    if (duplicate != null) return duplicate;
     return ServerRejection(
       status: e.statusCode ?? 0,
       rawBody: _encodeBody(e.details, e.message),
@@ -361,6 +365,50 @@ TimestampMismatchError? _asTimestampMismatch(ValidationException e) {
   final match = _timestampMismatchPattern.firstMatch(haystack);
   if (excType != 'TimestampMismatchError' && match == null) return null;
   return TimestampMismatchError(serverModified: match?.group(1));
+}
+
+/// MariaDB's unique-key text, e.g. `Duplicate entry '7f1c' for key
+/// 'mobile_uuid'`. The key name is the index name, which Frappe derives from
+/// the fieldname for a `unique: 1` field.
+final _duplicateMobileUuidKeyPattern = RegExp(
+  r"duplicate entry '[^']*' for key '[^']*mobile_uuid[^']*'",
+  caseSensitive: false,
+);
+
+/// Recognises a server refusal that means "this record is already here", so
+/// the engine's `_resolveDuplicate` can link the phone to the existing row.
+///
+/// Before SPEC-0030 E2 nothing produced [DuplicateEntryError], so that path
+/// was dead code and every such refusal left a failed "Not synced" card. Three
+/// shapes, from Frappe's `base_document.py`:
+///
+///   * `exc_type: DuplicateEntryError` (HTTP 409) — a primary-key clash.
+///   * `exc_type: UniqueValidationError` (HTTP 417) whose body names the
+///     `mobile_uuid` key or its "Mobile UUID" label — the unique index SAF and
+///     DAF carry. A unique clash on any OTHER field is a real data problem and
+///     stays a ServerRejection.
+///   * no `exc_type` (a body that was not a JSON map) but the raw MariaDB
+///     text for the `mobile_uuid` key.
+DuplicateEntryError? _asDuplicateEntry(dynamic body, String message) {
+  final excType = body is Map ? body['exc_type']?.toString() : null;
+  final haystack = '$message ${body ?? ''}';
+  if (excType == 'DuplicateEntryError') return DuplicateEntryError();
+  // Matched narrowly (the key clause or the "must be unique" sentence), not on
+  // any mention of mobile_uuid, so a clash on another field whose body happens
+  // to carry the uuid is not mistaken for a repeat.
+  final namesMobileUuid =
+      _duplicateMobileUuidKeyPattern.hasMatch(haystack) ||
+      RegExp(
+        r'mobile[_ ]uuid must be unique',
+        caseSensitive: false,
+      ).hasMatch(haystack);
+  if (excType == 'UniqueValidationError' && namesMobileUuid) {
+    return DuplicateEntryError();
+  }
+  if (excType == null && _duplicateMobileUuidKeyPattern.hasMatch(haystack)) {
+    return DuplicateEntryError();
+  }
+  return null;
 }
 
 /// Best-effort JSON encode of an [ApiException]'s `details` (which may be a

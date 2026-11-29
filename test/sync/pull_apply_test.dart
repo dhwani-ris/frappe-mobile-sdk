@@ -134,6 +134,85 @@ void main() {
     expect(c.first['item_code'], 'A');
   });
 
+  // ── SPEC-0030 D: guarded server uuid on pull ────────────────────────────
+  // A fresh v4 for every newly pulled row meant the next push sent a uuid the
+  // server had never seen and overwrote its own (1,384 rewrites on prod).
+  Future<void> pullOne(Map<String, dynamic> row) => PullApply.applyPage(
+    db: db,
+    parentMeta: parentMeta,
+    parentTable: 'docs__sales_order',
+    childMetasByFieldname: {
+      'items': PullApplyChildInfo('Sales Order Item', childMeta),
+    },
+    rows: [row],
+  );
+
+  test('SDK_PULL_ADOPTS_SERVER_UUID: a new row keeps the server mobile_uuid',
+      () async {
+    await pullOne({
+      'name': 'SO-7',
+      'modified': '2026-01-01 00:00:00',
+      'mobile_uuid': 'srv-uuid-7',
+      'items': const [],
+    });
+    final p = await db.query('docs__sales_order');
+    expect(p.single['mobile_uuid'], 'srv-uuid-7');
+    expect(p.single['server_name'], 'SO-7');
+  });
+
+  test('SDK_PULL_UUID_TAKEN_GETS_V4: a uuid another local row holds is not '
+      'reused', () async {
+    await db.insert('docs__sales_order', {
+      'mobile_uuid': 'srv-uuid-7',
+      'server_name': 'SO-OTHER',
+      'sync_status': 'synced',
+      'local_modified': 1,
+    });
+    await pullOne({
+      'name': 'SO-7',
+      'modified': '2026-01-01 00:00:00',
+      'mobile_uuid': 'srv-uuid-7',
+      'items': const [],
+    });
+    final pulled = (await db.query(
+      'docs__sales_order',
+      where: 'server_name = ?',
+      whereArgs: ['SO-7'],
+    )).single;
+    expect(pulled['mobile_uuid'], isNot('srv-uuid-7'));
+    expect((pulled['mobile_uuid'] as String).length, 36);
+  });
+
+  test('SDK_PULL_EMPTY_UUID_GETS_V4: empty or missing server uuid → v4',
+      () async {
+    await pullOne({
+      'name': 'SO-8',
+      'modified': '2026-01-01 00:00:00',
+      'mobile_uuid': '',
+      'items': const [],
+    });
+    final p = (await db.query('docs__sales_order')).single;
+    expect((p['mobile_uuid'] as String).length, 36);
+  });
+
+  test('SDK_PULL_EXISTING_ROW_KEEPS_UUID: a row already held keeps its uuid',
+      () async {
+    await db.insert('docs__sales_order', {
+      'mobile_uuid': 'local-u',
+      'server_name': 'SO-9',
+      'sync_status': 'synced',
+      'local_modified': 1,
+    });
+    await pullOne({
+      'name': 'SO-9',
+      'modified': '2026-01-02 00:00:00',
+      'mobile_uuid': 'srv-uuid-9',
+      'items': const [],
+    });
+    final p = (await db.query('docs__sales_order')).single;
+    expect(p['mobile_uuid'], 'local-u');
+  });
+
   test('UPSERT updates existing, preserves mobile_uuid', () async {
     await db.insert('docs__sales_order', {
       'mobile_uuid': 'u1',

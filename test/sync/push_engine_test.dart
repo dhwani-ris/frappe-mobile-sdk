@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:frappe_mobile_sdk/src/api/exceptions.dart';
 import 'package:frappe_mobile_sdk/src/sync/push_engine.dart';
 import 'package:frappe_mobile_sdk/src/sync/sync_state_notifier.dart';
 import 'package:frappe_mobile_sdk/src/sync/idempotency_strategy.dart';
@@ -212,6 +213,46 @@ void main() {
       greaterThanOrEqualTo(2),
       reason: 'must retry at least once before giving up',
     );
+  });
+
+  test('SDK_IN_DRAIN_RETRY_CAP: a timing-out INSERT is sent exactly 1 + 3 '
+      'times per drain (SPEC-0030 E3)', () async {
+    var sends = 0;
+    final engine = buildEngine(
+      send: (m, p, sn) async {
+        sends++;
+        throw TimeoutError(message: 'too slow');
+      },
+    );
+    await engine.runOnce();
+    expect(sends, 4);
+  });
+
+  test('SDK retry defaults: 2/5/10 s in-drain, 5 across drains (SPEC-0030 E3)',
+      () {
+    final engine = PushEngine(
+      db: db,
+      outboxDao: outbox,
+      attachmentDao: PendingAttachmentDao(db),
+      metaDao: metaDao,
+      pool: ConcurrencyPool(maxConcurrent: 1),
+      notifier: SyncStateNotifier(),
+      idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+      metaResolver: (dt) async => DocTypeMeta(name: dt, fields: const []),
+      childMetaResolver: (dt) async => DocTypeMeta(name: dt, fields: const []),
+      send: (m, p, sn) async => const {},
+      serverFetcher: (_, _) async => const {},
+      resolveServerName: (_, _) async => null,
+      attachmentUploader:
+          (file, {doctype, docname, fileName, isPrivate = true}) =>
+              throw UnimplementedError(),
+    );
+    expect(engine.networkBackoff, const [
+      Duration(seconds: 2),
+      Duration(seconds: 5),
+      Duration(seconds: 10),
+    ]);
+    expect(engine.maxAutoRetryAttempts, 5);
   });
 
   test('TimeoutError surfaces with TIMEOUT errorCode', () async {
@@ -620,6 +661,155 @@ void main() {
     expect(outRow!.state, OutboxState.failed);
     expect(outRow.errorCode, ErrorCode.NETWORK);
   });
+
+  // ── SPEC-0030 E1 / E2 ────────────────────────────────────────────────────
+  // The field SDK re-POSTed an INSERT after a timeout without asking the
+  // server whether the first POST had committed (767 duplicate Scheme
+  // Applications on prod). These pin the check before every repeat POST.
+  final l3Meta = DocTypeMeta(
+    name: 'Customer',
+    autoname: null,
+    fields: [f('customer_name', 'Data')],
+  );
+
+  test(
+    'SDK_CROSS_DRAIN_INSERT_CHECKS_FIRST: a re-queued INSERT looks up before '
+    'its first POST of the drain and adopts the committed row',
+    () async {
+      // A previous drain dispatched this row (sync_attempts=1) and never got
+      // a reply, so it has no server_name.
+      await db.update(
+        'docs__customer',
+        {'sync_attempts': 1},
+        where: 'mobile_uuid=?',
+        whereArgs: ['u-c-1'],
+      );
+      var sendCalls = 0;
+      var lookupCalls = 0;
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async {
+          sendCalls++;
+          return {'name': 'CUST-dup', 'modified': '2026-01-03 00:00:00'};
+        },
+        serverLookupByUuid: (doctype, uuid) async {
+          lookupCalls++;
+          return {'name': 'CUST-late', 'modified': '2026-01-02 00:00:00'};
+        },
+      );
+      await engine.runOnce();
+      expect(lookupCalls, 1);
+      expect(sendCalls, 0, reason: 'the first POST committed — never repeat it');
+      expect(await outbox.findById(1), isNull);
+      final docRow = (await db.query('docs__customer')).first;
+      expect(docRow['server_name'], 'CUST-late');
+      expect(docRow['sync_status'], 'synced');
+    },
+  );
+
+  test(
+    'SDK_FIRST_EVER_INSERT_NO_LOOKUP: a never-attempted INSERT POSTs directly',
+    () async {
+      var lookupCalls = 0;
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async => {
+          'name': 'CUST-1',
+          'modified': '2026-01-01 00:00:00',
+        },
+        serverLookupByUuid: (doctype, uuid) async {
+          lookupCalls++;
+          return null;
+        },
+      );
+      await engine.runOnce();
+      expect(lookupCalls, 0);
+      expect((await db.query('docs__customer')).first['server_name'], 'CUST-1');
+    },
+  );
+
+  test(
+    'SDK_LOOKUP_NETWORK_FAILURE_SKIPS_POST: a lookup that cannot reach the '
+    'server sends no POST and keeps backing off',
+    () async {
+      var sendCalls = 0;
+      var lookupCalls = 0;
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async {
+          sendCalls++;
+          throw TimeoutError(message: 'timed out after 30 s');
+        },
+        serverLookupByUuid: (doctype, uuid) async {
+          lookupCalls++;
+          throw NetworkError(message: 'offline');
+        },
+      );
+      await engine.runOnce();
+      expect(sendCalls, 1, reason: 'only the original POST; no blind repeat');
+      expect(lookupCalls, 3, reason: 'one lookup per remaining attempt');
+      final outRow = await outbox.findById(1);
+      expect(outRow!.state, OutboxState.failed);
+      expect(
+        outRow.errorCode == ErrorCode.NETWORK ||
+            outRow.errorCode == ErrorCode.TIMEOUT,
+        isTrue,
+        reason: 'stays in the transient budget',
+      );
+    },
+  );
+
+  test(
+    'SDK_DUPLICATE_LINKS_TO_EXISTING: a UniqueValidationError on mobile_uuid '
+    'from the server links to the row it already holds',
+    () async {
+      var lookupCalls = 0;
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async => throw ValidationException(
+          'Mobile UUID must be unique',
+          {
+            'exc_type': 'UniqueValidationError',
+            'exception':
+                "frappe.exceptions.UniqueValidationError: ('Customer', "
+                "'CUST-9', IntegrityError(1062, \"Duplicate entry 'u-c-1' "
+                "for key 'mobile_uuid'\"))",
+          },
+        ),
+        serverLookupByUuid: (doctype, uuid) async {
+          lookupCalls++;
+          return {'name': 'CUST-held', 'modified': '2026-01-02 00:00:00'};
+        },
+      );
+      await engine.runOnce();
+      expect(lookupCalls, 1);
+      expect(await outbox.findById(1), isNull);
+      final docRow = (await db.query('docs__customer')).first;
+      expect(docRow['server_name'], 'CUST-held');
+      expect(docRow['sync_status'], 'synced');
+    },
+  );
+
+  test(
+    'SDK_UNRESOLVED_DUPLICATE_FAILS_VALIDATION: no existing row found → '
+    'failed/VALIDATION, outside the auto-retry budget',
+    () async {
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async => throw DuplicateEntryError(),
+        serverLookupByUuid: (doctype, uuid) async => null,
+      );
+      await engine.runOnce();
+      final outRow = await outbox.findById(1);
+      expect(outRow!.state, OutboxState.failed);
+      expect(outRow.errorCode, ErrorCode.VALIDATION);
+    },
+  );
 
   test(
     'WriteQueue: response writeback routes through per-doctype queue',
