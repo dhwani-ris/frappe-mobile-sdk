@@ -210,8 +210,14 @@ class PushEngine {
   Future<void> _process(OutboxRow row, {bool mergeAttempted = false}) async {
     await outboxDao.markInFlight(row.id);
     try {
-      final response = await _dispatchOnce(row);
-      await _writeBack(row, response);
+      final dispatched = await _dispatchOnce(row);
+      final adoptedOver = dispatched.adoptedOver;
+      if (adoptedOver != null &&
+          adoptedDiffersFromLocal(adoptedOver, dispatched.response)) {
+        await _linkAndSendLocal(row, dispatched.response, mergeAttempted);
+        return;
+      }
+      await _writeBack(row, dispatched.response);
     } on TimestampMismatchError catch (e) {
       // `mergeAttempted` breaks the merge-retry recursion: the slim
       // outbox no longer carries `retry_count`, so a counter-based guard
@@ -305,7 +311,7 @@ class PushEngine {
   /// Frappe (UPDATE via `check_if_latest`; SUBMIT/CANCEL via
   /// "already submitted/cancelled" errors; DELETE 404 ≈ already gone) and
   /// don't trigger any of these branches.
-  Future<Map<String, dynamic>> _dispatchOnce(OutboxRow row) async {
+  Future<_Dispatched> _dispatchOnce(OutboxRow row) async {
     final meta = await metaResolver(row.doctype);
     // L1/L2/L3 selection — caches per-session per-doctype + emits
     // init warning on first L3 doctype lacking mobile_uuid.
@@ -387,7 +393,9 @@ class PushEngine {
           serverLookupByUuid != null) {
         try {
           final existing = await _lookupByUuid(row);
-          if (existing != null) return existing;
+          if (existing != null) {
+            return _Dispatched(existing, adoptedOver: payload);
+          }
         } on NetworkError catch (e) {
           // The check itself could not reach the server. POSTing anyway is
           // exactly the blind repeat this check exists to stop, so count the
@@ -407,10 +415,15 @@ class PushEngine {
       }
 
       try {
-        return await _sendTranslated(method, payload, docServerName);
+        return _Dispatched(
+          await _sendTranslated(method, payload, docServerName),
+        );
       } on DuplicateEntryError catch (e) {
         if (!isInsert) rethrow;
-        return await _resolveDuplicate(row, decision, e);
+        return _Dispatched(
+          await _resolveDuplicate(row, decision, e),
+          adoptedOver: payload,
+        );
       } on NetworkError catch (e) {
         lastTransient = e;
       } on TimeoutError catch (e) {
@@ -516,6 +529,88 @@ class PushEngine {
         throw NetworkError(message: 'lookup failed: ${e.message} ($status)');
       }
       return null;
+    }
+  }
+
+  /// Links the record to the server row it was just adopted into, keeping
+  /// the local values, and sends them as an UPDATE of that row.
+  ///
+  /// An adoption means the earlier POST committed with its reply lost. The
+  /// surveyor may have edited since (the INSERT outbox row is only re-armed
+  /// by a save), so the server row can hold an older version than the phone.
+  /// Writing it back as `synced` would mean the edit is never sent (SPEC-0030
+  /// v1.4). Instead the row takes `server_name` and the server's `modified`
+  /// (so the PUT passes `check_if_latest`), stays `dirty`, and its outbox row
+  /// becomes an UPDATE that is dispatched at once. If that PUT fails, the
+  /// UPDATE stays queued against the linked row; it can never become a blind
+  /// POST, because the row now has a `server_name`.
+  Future<void> _linkAndSendLocal(
+    OutboxRow row,
+    Map<String, dynamic> adopted,
+    bool mergeAttempted,
+  ) async {
+    final serverName = (adopted['name'] ?? adopted['docname'])?.toString();
+    if (serverName == null || serverName.isEmpty) {
+      throw ServerRejection(
+        status: 0,
+        rawBody: 'Adopted server doc missing both "name" and "docname"',
+      );
+    }
+    final serverModified = adopted['modified']?.toString();
+    final meta = await metaResolver(row.doctype);
+    final childMetas = await _childMetasFor(meta);
+    final childTables = [
+      for (final c in childMetas.values) normalizeDoctypeTableName(c.doctype),
+    ];
+    final parentTable =
+        await metaDao.getTableName(row.doctype) ??
+        normalizeDoctypeTableName(row.doctype);
+
+    Future<void> apply(Transaction txn) async {
+      await ResponseWriteback.foldPulledCopy(
+        txn: txn,
+        row: row,
+        parentTable: parentTable,
+        childTables: childTables,
+        serverName: serverName,
+      );
+      await txn.update(
+        parentTable,
+        <String, Object?>{
+          'server_name': serverName,
+          if (serverModified != null && serverModified.isNotEmpty)
+            'modified': serverModified,
+          'sync_status': 'dirty',
+        },
+        where: 'mobile_uuid = ?',
+        whereArgs: [row.mobileUuid],
+      );
+      // Straight to in_flight, as in _autoMergeAndRetry: a concurrent drain
+      // must not see it pending and double-dispatch it.
+      await txn.update(
+        'outbox',
+        <String, Object?>{
+          'operation': OutboxOperation.update.wireName,
+          'state': OutboxState.inFlight.wireName,
+        },
+        where: 'id = ?',
+        whereArgs: [row.id],
+      );
+    }
+
+    if (writeQueueResolver != null) {
+      final wq = _writeQueues.putIfAbsent(
+        row.doctype,
+        () => writeQueueResolver!(row.doctype),
+      );
+      await wq.submit<void>(apply);
+    } else {
+      await db.transaction(apply);
+    }
+
+    final updated = await outboxDao.findById(row.id);
+    if (updated != null) {
+      await _process(updated, mergeAttempted: mergeAttempted);
     }
   }
 
@@ -823,4 +918,90 @@ class PushEngine {
       out.add(v);
     }
   }
+}
+
+/// What one dispatch produced: the server's [response], and — when that
+/// response is a server row ADOPTED rather than the reply to this POST — the
+/// local payload it was adopted over, so the caller can tell whether the
+/// server row already holds the local values.
+class _Dispatched {
+  final Map<String, dynamic> response;
+  final Map<String, Object?>? adoptedOver;
+  const _Dispatched(this.response, {this.adoptedOver});
+}
+
+/// Keys that are not record content: identity, bookkeeping and ordering.
+const _adoptCompareSkip = <String>{
+  'doctype',
+  'name',
+  'mobile_uuid',
+  'modified',
+  'creation',
+  'owner',
+  'modified_by',
+  'docstatus',
+  'idx',
+  'parent',
+  'parentfield',
+  'parenttype',
+};
+
+/// Whether the adopted server doc [server] differs from the local [payload]
+/// (as `PayloadAssembler` built it, so system and local-only columns are
+/// already excluded exactly as the push excludes them). SPEC-0030 v1.4.
+///
+/// Only keys present in both are compared: a key the server doc lacks cannot
+/// be judged. Child tables compare row by row, in order. Scalars compare
+/// loosely (null and empty are equal, numbers by value, booleans as 0/1), so
+/// a type round-trip is not mistaken for an edit. Erring towards "differs"
+/// costs one extra PUT; erring the other way loses an edit.
+@visibleForTesting
+bool adoptedDiffersFromLocal(
+  Map<String, Object?> payload,
+  Map<String, dynamic> server,
+) {
+  for (final entry in payload.entries) {
+    final key = entry.key;
+    if (_adoptCompareSkip.contains(key)) continue;
+    if (!server.containsKey(key)) continue;
+    final local = entry.value;
+    final remote = server[key];
+    if (local is List) {
+      if (remote is! List || remote.length != local.length) return true;
+      for (var i = 0; i < local.length; i++) {
+        final l = local[i];
+        final r = remote[i];
+        if (l is Map && r is Map) {
+          if (adoptedDiffersFromLocal(
+            Map<String, Object?>.from(l),
+            Map<String, dynamic>.from(r),
+          )) {
+            return true;
+          }
+        } else if (!_sameScalar(l, r)) {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (!_sameScalar(local, remote)) return true;
+  }
+  return false;
+}
+
+bool _sameScalar(Object? a, Object? b) {
+  Object? norm(Object? v) {
+    if (v == null) return null;
+    if (v is bool) return v ? 1 : 0;
+    if (v is String && v.isEmpty) return null;
+    return v;
+  }
+
+  final x = norm(a);
+  final y = norm(b);
+  if (x == null || y == null) return x == y;
+  final nx = x is num ? x : num.tryParse(x.toString());
+  final ny = y is num ? y : num.tryParse(y.toString());
+  if (nx != null && ny != null) return nx == ny;
+  return x.toString() == y.toString();
 }

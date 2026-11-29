@@ -78,7 +78,7 @@ class ResponseWriteback {
     }
     final serverModified = response['modified'] as String?;
 
-    await _foldPulledCopy(
+    await foldPulledCopy(
       txn: txn,
       row: row,
       parentTable: parentTable,
@@ -221,7 +221,11 @@ class ResponseWriteback {
         if (isParent) 'mobile_uuid != ?',
         if (isOwnChild) 'parent_uuid IS NOT ?',
       ];
-      final match = cols.map((c) => '"$c" = ?').join(' OR ');
+      // Substring, not equality: a uuid embedded in JSON text
+      // (push_base_payload, a Table MultiSelect value) is a reference too
+      // (SPEC-0030 v1.4). A false positive only means a kept copy and a
+      // conflict, which is the safe direction.
+      final match = cols.map((c) => 'instr("$c", ?) > 0').join(' OR ');
       final where = [...scope, '($match)'].join(' AND ');
       final args = <Object?>[
         if (isParent) uuid,
@@ -250,7 +254,7 @@ class ResponseWriteback {
   /// own, or one any other local row refers to by uuid ([_isReferenced]), is
   /// never deleted: [LocalServerNameClash] sends this push to `conflict` and
   /// both rows are kept.
-  static Future<void> _foldPulledCopy({
+  static Future<void> foldPulledCopy({
     required Transaction txn,
     required OutboxRow row,
     required String parentTable,

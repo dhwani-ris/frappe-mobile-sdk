@@ -986,6 +986,43 @@ void main() {
   );
 
   test(
+    'SDK_FOLD_SEES_UUID_INSIDE_JSON (v1.4): a uuid embedded in JSON text '
+    '(push_base_payload, a Table MultiSelect value) counts as a reference',
+    () async {
+      await db.insert('docs__customer', {
+        'mobile_uuid': 'pulled-v4',
+        'server_name': 'CUST-G',
+        'sync_status': 'synced',
+        'local_modified': 1,
+        'customer_name': 'ACME',
+      });
+      await db.execute(
+        'CREATE TABLE docs__visit (mobile_uuid TEXT PRIMARY KEY, '
+        'server_name TEXT, push_base_payload TEXT)',
+      );
+      await db.insert('docs__visit', {
+        'mobile_uuid': 'visit-1',
+        'push_base_payload': '{"customer":"pulled-v4","n":1}',
+      });
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async => {
+          'name': 'CUST-G',
+          'modified': '2026-01-02 00:00:00',
+        },
+      );
+      await engine.runOnce();
+      expect(
+        await db.query('docs__customer',
+            where: 'mobile_uuid = ?', whereArgs: ['pulled-v4']),
+        hasLength(1),
+      );
+      expect((await outbox.findById(1))!.state, OutboxState.conflict);
+    },
+  );
+
+  test(
     'SDK_L1_DUPLICATE_UNFETCHABLE_IS_FINAL (v1.2 low): on a field-named '
     'doctype the clash IS the uuid; a refused fetch fails VALIDATION',
     () async {
@@ -1034,6 +1071,198 @@ void main() {
       expect(outRow.errorCode, c.code);
     });
   }
+
+  group('adoptedDiffersFromLocal (SPEC-0030 v1.4)', () {
+    test('type round-trips and bookkeeping are not edits', () {
+      expect(
+        adoptedDiffersFromLocal(
+          {'doctype': 'X', 'a': '', 'n': 1, 'f': 1, 'modified': 'x'},
+          {'a': null, 'n': '1', 'f': true, 'modified': 'y', 'name': 'S'},
+        ),
+        isFalse,
+      );
+    });
+    test('a changed scalar or child value is an edit', () {
+      expect(adoptedDiffersFromLocal({'a': 'v2'}, {'a': 'v1'}), isTrue);
+      expect(
+        adoptedDiffersFromLocal(
+          {
+            'items': [
+              {'doctype': 'C', 'qty': 2, 'idx': 0},
+            ],
+          },
+          {
+            'items': [
+              {'name': 'r1', 'qty': 1, 'idx': 1},
+            ],
+          },
+        ),
+        isTrue,
+      );
+      expect(
+        adoptedDiffersFromLocal({'items': [{}, {}]}, {'items': [{}]}),
+        isTrue,
+        reason: 'a row added after the timeout',
+      );
+    });
+    test('a key the server doc lacks is not judged', () {
+      expect(adoptedDiffersFromLocal({'a': 'v2'}, {'name': 'S'}), isFalse);
+    });
+  });
+
+  // ── SPEC-0030 v1.4: an adoption must not swallow a post-timeout edit ────
+  // v1 committed with its reply lost; the surveyor then edited (v2 is in the
+  // live row, the INSERT outbox row merely re-armed). Adopting the server row
+  // as "synced" would mean v2 is never sent.
+  Future<void> seedEditedAfterTimeout() async {
+    await db.update(
+      'docs__customer',
+      {'sync_attempts': 1, 'customer_name': 'ACME v2'},
+      where: 'mobile_uuid=?',
+      whereArgs: ['u-c-1'],
+    );
+  }
+
+  test(
+    'SDK_ADOPT_SENDS_LATER_EDIT (lookup): timeout → edit → adopt via the '
+    'lookup → a PUT carrying v2 and the server modified goes out',
+    () async {
+      await seedEditedAfterTimeout();
+      final sent = <(String, String?, Map<String, Object?>)>[];
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async {
+          sent.add((m, sn, Map.of(p)));
+          if (m == 'POST') throw StateError('must not POST again');
+          return {'name': 'CUST-G', 'modified': '2026-01-03 00:00:00'};
+        },
+        serverLookupByUuid: (doctype, uuid) async => {
+          'name': 'CUST-G',
+          'modified': '2026-01-02 00:00:00',
+          'customer_name': 'ACME v1',
+        },
+      );
+      await engine.runOnce();
+      expect(sent, hasLength(1));
+      final (method, target, body) = sent.single;
+      expect(method, 'PUT');
+      expect(target, 'CUST-G');
+      expect(body['customer_name'], 'ACME v2');
+      expect(body['modified'], '2026-01-02 00:00:00',
+          reason: 'check_if_latest against the adopted row');
+      final row = (await db.query('docs__customer')).single;
+      expect(row['server_name'], 'CUST-G');
+      expect(row['customer_name'], 'ACME v2');
+      expect(row['sync_status'], 'synced');
+      expect(row['modified'], '2026-01-03 00:00:00');
+      expect(await db.query('outbox'), isEmpty);
+    },
+  );
+
+  test(
+    'SDK_ADOPT_SENDS_LATER_EDIT (_resolveDuplicate): a duplicate refusal '
+    'linked to a server row holding v1 still sends v2',
+    () async {
+      await db.update(
+        'docs__customer',
+        {'customer_name': 'ACME v2'},
+        where: 'mobile_uuid=?',
+        whereArgs: ['u-c-1'],
+      );
+      final sent = <(String, String?, Map<String, Object?>)>[];
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async {
+          sent.add((m, sn, Map.of(p)));
+          if (m == 'POST') {
+            throw DuplicateEntryError(namesMobileUuid: true);
+          }
+          return {'name': 'CUST-G', 'modified': '2026-01-03 00:00:00'};
+        },
+        serverLookupByUuid: (doctype, uuid) async => {
+          'name': 'CUST-G',
+          'modified': '2026-01-02 00:00:00',
+          'customer_name': 'ACME v1',
+        },
+      );
+      await engine.runOnce();
+      expect(sent.map((e) => e.$1), ['POST', 'PUT']);
+      expect(sent.last.$2, 'CUST-G');
+      expect(sent.last.$3['customer_name'], 'ACME v2');
+      expect(sent.last.$3['modified'], '2026-01-02 00:00:00');
+      final row = (await db.query('docs__customer')).single;
+      expect(row['sync_status'], 'synced');
+      expect(row['customer_name'], 'ACME v2');
+      expect(await db.query('outbox'), isEmpty);
+    },
+  );
+
+  test(
+    'SDK_ADOPT_EQUAL_NO_PUT: the server already holds the local values → '
+    'adopted as synced, nothing sent',
+    () async {
+      await db.update(
+        'docs__customer',
+        {'sync_attempts': 1},
+        where: 'mobile_uuid=?',
+        whereArgs: ['u-c-1'],
+      );
+      var sends = 0;
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async {
+          sends++;
+          return const {};
+        },
+        serverLookupByUuid: (doctype, uuid) async => {
+          'name': 'CUST-G',
+          'modified': '2026-01-02 00:00:00',
+          'customer_name': 'ACME',
+          'owner': 'someone@x',
+          'docstatus': 0,
+        },
+      );
+      await engine.runOnce();
+      expect(sends, 0);
+      final row = (await db.query('docs__customer')).single;
+      expect(row['server_name'], 'CUST-G');
+      expect(row['sync_status'], 'synced');
+    },
+  );
+
+  test(
+    'SDK_ADOPT_PUT_FAILURE_KEEPS_LINK: if the follow-up PUT fails, the row '
+    'keeps server_name and its UPDATE stays queued (never a blind POST)',
+    () async {
+      await seedEditedAfterTimeout();
+      final methods = <String>[];
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async {
+          methods.add(m);
+          throw NetworkError(message: 'offline');
+        },
+        serverLookupByUuid: (doctype, uuid) async => {
+          'name': 'CUST-G',
+          'modified': '2026-01-02 00:00:00',
+          'customer_name': 'ACME v1',
+        },
+      );
+      await engine.runOnce();
+      expect(methods.toSet(), {'PUT'});
+      final row = (await db.query('docs__customer')).single;
+      expect(row['server_name'], 'CUST-G');
+      expect(row['customer_name'], 'ACME v2');
+      expect(row['sync_status'], isNot('synced'));
+      final ob = (await db.query('outbox')).single;
+      expect(ob['operation'], 'UPDATE');
+      expect(ob['state'], 'failed');
+    },
+  );
 
   test(
     'SDK_ADOPT_DIRTY_PULLED_COPY_CONFLICTS: a pulled copy with its own '
