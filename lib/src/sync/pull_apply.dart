@@ -411,7 +411,13 @@ class PullApply {
     if (queued.any((q) => q['state'] == 'in_flight')) return;
     await txn.update(
       parentTable,
-      <String, Object?>{'server_name': serverName, 'modified': serverModified},
+      <String, Object?>{
+        'server_name': serverName,
+        // A pulled row without `modified` must not null the local stamp
+        // (SPEC-0030 v1.3); the local one is the best base for the PUT.
+        if (serverModified != null && serverModified.isNotEmpty)
+          'modified': serverModified,
+      },
       where: 'mobile_uuid = ?',
       whereArgs: [uuid],
     );

@@ -1003,6 +1003,38 @@ void main() {
     },
   );
 
+  for (final c in [
+    (
+      label: 'a 5xx stays transient',
+      error: ApiException('Service Unavailable', 503),
+      code: ErrorCode.NETWORK,
+    ),
+    (
+      label: 'a 401 is AUTH',
+      error: AuthException('session expired', 401),
+      code: ErrorCode.AUTH,
+    ),
+    (
+      label: 'a 403 is AUTH',
+      error: AuthException('forbidden', 403),
+      code: ErrorCode.AUTH,
+    ),
+  ]) {
+    test('SDK_L1_DUPLICATE_FETCH_FAILURE (v1.3): ${c.label}, not VALIDATION',
+        () async {
+      final engine = buildEngine(
+        send: (m, p, sn) async => throw ApiException('Duplicate', 409, {
+          'exc_type': 'DuplicateEntryError',
+        }),
+        serverFetcher: (doctype, name) async => throw c.error,
+      );
+      await engine.runOnce();
+      final outRow = await outbox.findById(1);
+      expect(outRow!.state, OutboxState.failed);
+      expect(outRow.errorCode, c.code);
+    });
+  }
+
   test(
     'SDK_ADOPT_DIRTY_PULLED_COPY_CONFLICTS: a pulled copy with its own '
     'unsent edits is never deleted; the INSERT goes to conflict with a reason',

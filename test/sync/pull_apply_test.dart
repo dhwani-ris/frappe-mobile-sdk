@@ -263,6 +263,21 @@ void main() {
     expect(ob['operation'], 'UPDATE');
   });
 
+  test('SDK_PULL_GHOST_NULL_MODIFIED_KEEPS_LOCAL (v1.3): a pulled row with no '
+      'modified never nulls the local one', () async {
+    await seedPendingInsert(
+      localModified: 1000,
+      lastAttemptAt: 2000,
+      outboxState: 'failed',
+    );
+    await db.update('docs__sales_order', {'modified': '2026-11-28 09:00:00'},
+        where: "mobile_uuid = 'x-uuid'");
+    await pullOne({...ghost}..remove('modified'));
+    final row = (await db.query('docs__sales_order')).single;
+    expect(row['server_name'], 'SO-G');
+    expect(row['modified'], '2026-11-28 09:00:00');
+  });
+
   test('SDK_PULL_GHOST_T1_T2_T3 (v1.2 C1): commit with a lost reply, an edit, '
       'then a drain that stamps the row and fails offline — the edit survives',
       () async {

@@ -461,14 +461,21 @@ class PushEngine {
       // L1: name == mobile_uuid by definition, so this clash IS the uuid.
       // If the existing row cannot be fetched (not ours, not readable), a
       // re-send hits the same clash: mark it final rather than spend the
-      // auto-retry budget on it (SPEC-0030 v1.2). A network failure on the
-      // fetch is still transient.
+      // auto-retry budget on it (SPEC-0030 v1.2). A fetch that failed for
+      // a reason unrelated to the row stays out of VALIDATION (v1.3): a
+      // network failure or a 5xx is transient, as on the lookup (M4), and a
+      // 401/403 is a session problem, so AUTH.
       try {
         return await serverFetcher(row.doctype, row.mobileUuid);
       } on FrappeException catch (e) {
+        if (e is AuthException) throw AuthError(message: e.message);
         final translated = translateFrappeException(e);
         if (translated is NetworkError || translated is TimeoutError) {
           throw translated;
+        }
+        final status = e.statusCode ?? 0;
+        if (status >= 500 && status < 600) {
+          throw NetworkError(message: 'fetch failed: ${e.message} ($status)');
         }
         throw DuplicateEntryError(
           existingName: err.existingName,
