@@ -862,6 +862,10 @@ void main() {
       final outRow = await outbox.findById(1);
       expect(outRow!.state, OutboxState.failed);
       expect(outRow.errorCode, ErrorCode.NETWORK);
+      // v1.2 low: a permanent 5xx is bounded by the across-drain cap of 5
+      // (resetTransientFailedToPending), after which the row stays failed
+      // with this reason on it.
+      expect(outRow.errorMessage, contains('502'));
     },
   );
 
@@ -935,6 +939,67 @@ void main() {
       expect(rows.single['server_name'], 'CUST-G');
       expect(rows.single['sync_status'], 'synced');
       expect(await db.query('outbox'), isEmpty);
+    },
+  );
+
+  test(
+    'SDK_FOLD_KEEPS_REFERENCED_COPY (v1.2 H): a clean pulled copy that a '
+    'follow-up links to by uuid is kept, so the follow-up stays syncable',
+    () async {
+      await db.insert('docs__customer', {
+        'mobile_uuid': 'pulled-v4',
+        'server_name': 'CUST-G',
+        'sync_status': 'synced',
+        'local_modified': 1,
+        'customer_name': 'ACME',
+      });
+      // A follow-up of another doctype, created against the pulled copy.
+      await db.execute(
+        'CREATE TABLE docs__visit (mobile_uuid TEXT PRIMARY KEY, '
+        'server_name TEXT, customer TEXT, customer__is_local INTEGER)',
+      );
+      await db.insert('docs__visit', {
+        'mobile_uuid': 'visit-1',
+        'customer': 'pulled-v4',
+        'customer__is_local': 1,
+      });
+      final engine = buildEngine(
+        idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: false),
+        customMeta: l3Meta,
+        send: (m, p, sn) async => {
+          'name': 'CUST-G',
+          'modified': '2026-01-02 00:00:00',
+        },
+      );
+      await engine.runOnce();
+      final copy = await db.query(
+        'docs__customer',
+        where: 'mobile_uuid = ?',
+        whereArgs: ['pulled-v4'],
+      );
+      expect(copy.single['server_name'], 'CUST-G',
+          reason: 'the follow-up link still resolves to a server name');
+      final outRow = await outbox.findById(1);
+      expect(outRow!.state, OutboxState.conflict);
+      expect(outRow.errorMessage, contains('CUST-G'));
+    },
+  );
+
+  test(
+    'SDK_L1_DUPLICATE_UNFETCHABLE_IS_FINAL (v1.2 low): on a field-named '
+    'doctype the clash IS the uuid; a refused fetch fails VALIDATION',
+    () async {
+      final engine = buildEngine(
+        send: (m, p, sn) async => throw ApiException('Duplicate', 409, {
+          'exc_type': 'DuplicateEntryError',
+        }),
+        serverFetcher: (doctype, name) async =>
+            throw ApiException('Not found', 404),
+      );
+      await engine.runOnce();
+      final outRow = await outbox.findById(1);
+      expect(outRow!.state, OutboxState.failed);
+      expect(outRow.errorCode, ErrorCode.VALIDATION);
     },
   );
 

@@ -193,6 +193,8 @@ void main() {
     required int localModified,
     required int? lastAttemptAt,
     required String outboxState,
+    String? errorCode,
+    String? errorMessage,
   }) async {
     for (final s in systemTablesDDL()) {
       await db.execute(s);
@@ -205,14 +207,23 @@ void main() {
       'sync_attempts': 1,
       'customer': 'LOCAL-CUST',
     });
+    await db.insert('docs__sales_order_item', {
+      'mobile_uuid': 'x-child',
+      'parent_uuid': 'x-uuid',
+      'parent_doctype': 'Sales Order',
+      'parentfield': 'items',
+      'idx': 0,
+      'item_code': 'LOCAL-ITEM',
+    });
     await db.insert('outbox', {
       'doctype': 'Sales Order',
       'mobile_uuid': 'x-uuid',
       'operation': 'INSERT',
       'state': outboxState,
       'created_at': 1,
-      'error_code': outboxState == 'failed' ? 'TIMEOUT' : null,
-      'error_message': outboxState == 'failed' ? 'timed out' : null,
+      'error_code': errorCode ?? (outboxState == 'failed' ? 'TIMEOUT' : null),
+      'error_message':
+          errorMessage ?? (outboxState == 'failed' ? 'timed out' : null),
     });
   }
 
@@ -221,50 +232,59 @@ void main() {
     'modified': '2026-11-29 10:00:00',
     'mobile_uuid': 'x-uuid',
     'customer': 'SERVER-CUST',
-    'items': const [],
+    'items': const [
+      {'name': 'row-1', 'item_code': 'SERVER-ITEM'},
+    ],
   };
 
-  test('SDK_PULL_LINKS_GHOST_COMMIT: pending INSERT, then pull of its ghost '
-      'commit → one local row, linked, no outbox row left', () async {
+  Future<void> expectLinkedKeepingLocal() async {
+    final rows = await db.query('docs__sales_order');
+    expect(rows, hasLength(1), reason: 'never a second row for one record');
+    expect(rows.single['mobile_uuid'], 'x-uuid');
+    expect(rows.single['server_name'], 'SO-G');
+    expect(rows.single['customer'], 'LOCAL-CUST', reason: 'local value kept');
+    expect(rows.single['modified'], '2026-11-29 10:00:00',
+        reason: 'the PUT must pass check_if_latest');
+    final kids = await db.query('docs__sales_order_item');
+    expect(kids.single['item_code'], 'LOCAL-ITEM', reason: 'children local');
+  }
+
+  test('SDK_PULL_GHOST_ALWAYS_KEEPS_LOCAL (v1.2 C1): pending INSERT, then pull '
+      'of its ghost commit → one row, linked, local values kept, UPDATE queued',
+      () async {
     await seedPendingInsert(
       localModified: 1000,
       lastAttemptAt: 2000,
       outboxState: 'failed',
     );
     await pullOne(ghost);
-    final rows = await db.query('docs__sales_order');
-    expect(rows, hasLength(1), reason: 'never a second row for one record');
-    expect(rows.single['mobile_uuid'], 'x-uuid');
-    expect(rows.single['server_name'], 'SO-G');
-    expect(rows.single['sync_status'], 'synced');
-    expect(rows.single['customer'], 'SERVER-CUST');
-    expect(await db.query('outbox'), isEmpty);
-  });
-
-  test('SDK_PULL_GHOST_WITH_LATER_EDITS_BECOMES_UPDATE: edits after the last '
-      'dispatch are kept and re-queued as an UPDATE of the server row',
-      () async {
-    await seedPendingInsert(
-      localModified: 3000,
-      lastAttemptAt: 2000,
-      outboxState: 'failed',
-    );
-    await pullOne(ghost);
-    final rows = await db.query('docs__sales_order');
-    expect(rows, hasLength(1));
-    expect(rows.single['server_name'], 'SO-G');
-    expect(rows.single['customer'], 'LOCAL-CUST', reason: 'local edit kept');
-    expect(rows.single['modified'], '2026-11-29 10:00:00',
-        reason: 'check_if_latest must pass on the UPDATE');
-    expect(rows.single['sync_status'], 'dirty');
+    await expectLinkedKeepingLocal();
     final ob = (await db.query('outbox')).single;
     expect(ob['operation'], 'UPDATE');
-    expect(ob['state'], 'pending');
-    expect(ob['error_code'], isNull);
   });
 
-  test('SDK_PULL_GHOST_IN_FLIGHT_LINKS_ONLY: an INSERT being pushed right now '
-      'is linked but its outbox row is left to the push', () async {
+  test('SDK_PULL_GHOST_T1_T2_T3 (v1.2 C1): commit with a lost reply, an edit, '
+      'then a drain that stamps the row and fails offline — the edit survives',
+      () async {
+    // T1 the INSERT committed as SO-G, reply lost. T2 the user edits
+    // (local_modified 3000). T3 a drain stamps last_attempt_at 4000 and its
+    // lookup fails offline, so the stamp is LATER than the edit.
+    await seedPendingInsert(
+      localModified: 3000,
+      lastAttemptAt: 4000,
+      outboxState: 'failed',
+      errorCode: 'NETWORK',
+      errorMessage: 'lookup failed: offline',
+    );
+    await pullOne(ghost);
+    await expectLinkedKeepingLocal();
+    final ob = (await db.query('outbox')).single;
+    expect(ob['operation'], 'UPDATE', reason: 'the edit is queued for SO-G');
+  });
+
+  test('SDK_PULL_GHOST_IN_FLIGHT_UNTOUCHED (v1.2 M1): an INSERT being pushed '
+      'right now is left wholly to the push — no server_name, no second row',
+      () async {
     await seedPendingInsert(
       localModified: 1000,
       lastAttemptAt: 2000,
@@ -273,10 +293,43 @@ void main() {
     await pullOne(ghost);
     final rows = await db.query('docs__sales_order');
     expect(rows, hasLength(1));
-    expect(rows.single['server_name'], 'SO-G');
+    expect(rows.single['server_name'], isNull,
+        reason: 'a failed POST must still get the pre-retry lookup');
+    expect(rows.single['customer'], 'LOCAL-CUST');
     final ob = (await db.query('outbox')).single;
     expect(ob['operation'], 'INSERT');
     expect(ob['state'], 'in_flight');
+  });
+
+  test('SDK_PULL_GHOST_KEEPS_HOLD (v1.2 M2): a blocked INSERT keeps its state '
+      'and reason; only the operation changes', () async {
+    await seedPendingInsert(
+      localModified: 1000,
+      lastAttemptAt: 2000,
+      outboxState: 'blocked',
+      errorMessage: 'attachment pending upload',
+    );
+    await pullOne(ghost);
+    await expectLinkedKeepingLocal();
+    final ob = (await db.query('outbox')).single;
+    expect(ob['operation'], 'UPDATE');
+    expect(ob['state'], 'blocked');
+    expect(ob['error_message'], 'attachment pending upload');
+  });
+
+  test('SDK_PULL_GHOST_KEEPS_CONFLICT_STATE (v1.2 M2): a conflict INSERT keeps '
+      'its state and error; only the operation changes', () async {
+    await seedPendingInsert(
+      localModified: 1000,
+      lastAttemptAt: 2000,
+      outboxState: 'conflict',
+      errorMessage: 'needs review',
+    );
+    await pullOne(ghost);
+    final ob = (await db.query('outbox')).single;
+    expect(ob['operation'], 'UPDATE');
+    expect(ob['state'], 'conflict');
+    expect(ob['error_message'], 'needs review');
   });
 
   test('SDK_PULL_EMPTY_UUID_GETS_V4: empty or missing server uuid → v4',

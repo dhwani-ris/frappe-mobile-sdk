@@ -173,6 +173,70 @@ class ResponseWriteback {
     await txn.delete('outbox', where: 'id = ?', whereArgs: [row.id]);
   }
 
+  /// Whether any local row other than the copy itself (and its own child
+  /// rows) holds [uuid] in any text column: a follow-up's local Link, an
+  /// attachment row, anything.
+  ///
+  /// Deleting a copy that something points at by uuid would leave that row
+  /// blocked in `UuidRewriter` for good (SPEC-0030 v1.2 H). The SDK has no
+  /// primitive that rewrites stored references from one local uuid to
+  /// another — `UuidRewriter` only swaps a local uuid for a server name in an
+  /// outbound payload — so a referenced copy is never deleted; the caller
+  /// raises [LocalServerNameClash] and both rows are kept. The scan covers
+  /// every table and is slow on a large mirror, which is acceptable: it runs
+  /// only when a fold is needed, which is rare.
+  static Future<bool> _isReferenced({
+    required Transaction txn,
+    required String uuid,
+    required String parentTable,
+    required Iterable<String> childTables,
+  }) async {
+    final ownChildTables = childTables.toSet();
+    final tables = await txn.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table' "
+      "AND name NOT LIKE 'sqlite_%'",
+    );
+    for (final t in tables) {
+      final table = t['name'] as String;
+      final info = await txn.rawQuery('PRAGMA table_info("$table")');
+      final isParent = table == parentTable;
+      final isOwnChild = ownChildTables.contains(table);
+      final cols = <String>[];
+      for (final c in info) {
+        final name = c['name'] as String;
+        final type = (c['type'] as String? ?? '').toUpperCase();
+        final textual = type.isEmpty ||
+            type.contains('TEXT') ||
+            type.contains('CHAR') ||
+            type.contains('CLOB');
+        if (!textual) continue;
+        // The copy's own key, and its own children's back-pointer, are the
+        // rows being deleted, not references to them.
+        if ((isParent || isOwnChild) && name == 'mobile_uuid') continue;
+        if (isOwnChild && name == 'parent_uuid') continue;
+        cols.add(name);
+      }
+      if (cols.isEmpty) continue;
+      final scope = <String>[
+        if (isParent) 'mobile_uuid != ?',
+        if (isOwnChild) 'parent_uuid IS NOT ?',
+      ];
+      final match = cols.map((c) => '"$c" = ?').join(' OR ');
+      final where = [...scope, '($match)'].join(' AND ');
+      final args = <Object?>[
+        if (isParent) uuid,
+        if (isOwnChild) uuid,
+        for (var i = 0; i < cols.length; i++) uuid,
+      ];
+      final hit = await txn.rawQuery(
+        'SELECT 1 FROM "$table" WHERE $where LIMIT 1',
+        args,
+      );
+      if (hit.isNotEmpty) return true;
+    }
+    return false;
+  }
+
   /// Makes room for this record to take [serverName].
   ///
   /// Another local row may already hold it: a pull on an older SDK gave the
@@ -183,8 +247,9 @@ class ResponseWriteback {
   /// record, so when it is clean (synced, nothing queued) it is deleted, with
   /// its child rows, and this record — the one the surveyor made, which local
   /// links point at — keeps the server row. A copy with unsent edits of its
-  /// own is never deleted: [LocalServerNameClash] sends this push to
-  /// `conflict` instead.
+  /// own, or one any other local row refers to by uuid ([_isReferenced]), is
+  /// never deleted: [LocalServerNameClash] sends this push to `conflict` and
+  /// both rows are kept.
   static Future<void> _foldPulledCopy({
     required Transaction txn,
     required OutboxRow row,
@@ -208,7 +273,14 @@ class ResponseWriteback {
       whereArgs: [row.doctype, otherUuid],
       limit: 1,
     );
-    if (holders.first['sync_status'] != 'synced' || queued.isNotEmpty) {
+    if (holders.first['sync_status'] != 'synced' ||
+        queued.isNotEmpty ||
+        await _isReferenced(
+          txn: txn,
+          uuid: otherUuid,
+          parentTable: parentTable,
+          childTables: childTables,
+        )) {
       throw LocalServerNameClash(
         serverName: serverName,
         otherMobileUuid: otherUuid,

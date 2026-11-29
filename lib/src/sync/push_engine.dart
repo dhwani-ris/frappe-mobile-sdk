@@ -458,8 +458,23 @@ class PushEngine {
       return await serverFetcher(row.doctype, err.existingName!);
     }
     if (decision.level == IdempotencyLevel.userSetNaming) {
-      // L1: name == mobile_uuid by definition.
-      return await serverFetcher(row.doctype, row.mobileUuid);
+      // L1: name == mobile_uuid by definition, so this clash IS the uuid.
+      // If the existing row cannot be fetched (not ours, not readable), a
+      // re-send hits the same clash: mark it final rather than spend the
+      // auto-retry budget on it (SPEC-0030 v1.2). A network failure on the
+      // fetch is still transient.
+      try {
+        return await serverFetcher(row.doctype, row.mobileUuid);
+      } on FrappeException catch (e) {
+        final translated = translateFrappeException(e);
+        if (translated is NetworkError || translated is TimeoutError) {
+          throw translated;
+        }
+        throw DuplicateEntryError(
+          existingName: err.existingName,
+          namesMobileUuid: true,
+        );
+      }
     }
     // Fallback: error didn't carry the name and we're not in L1. Try the
     // mobile_uuid lookup if the consumer wired it; otherwise re-raise so

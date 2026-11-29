@@ -167,7 +167,7 @@ class PullApply {
         continue;
       }
 
-      var holdsRow = existing.isNotEmpty;
+      final holdsRow = existing.isNotEmpty;
       final String uuid;
       if (holdsRow) {
         uuid = existing.first['mobile_uuid'] as String;
@@ -186,9 +186,9 @@ class PullApply {
           );
         } else {
           // The phone's own INSERT, committed on the server but never
-          // acknowledged: link it rather than mint a second row (SPEC-0030
-          // v1.1 H1).
-          final takeSnapshot = await _linkGhostCommit(
+          // acknowledged: link it rather than mint a second row, and keep
+          // every local value (SPEC-0030 v1.1 H1, v1.2 C1).
+          await _linkGhostCommit(
             txn: txn,
             parentTable: parentTable,
             doctype: parentMeta.name,
@@ -196,9 +196,7 @@ class PullApply {
             serverName: serverName,
             serverModified: r['modified'] as String?,
           );
-          if (!takeSnapshot) continue;
-          uuid = ghost['mobile_uuid'] as String;
-          holdsRow = true;
+          continue;
         }
       }
 
@@ -363,7 +361,7 @@ class PullApply {
     if (candidate.isEmpty) return null;
     final rows = await txn.query(
       parentTable,
-      columns: ['mobile_uuid', 'server_name', 'local_modified', 'last_attempt_at'],
+      columns: ['mobile_uuid', 'server_name'],
       where: 'mobile_uuid = ?',
       whereArgs: [candidate],
       limit: 1,
@@ -379,20 +377,23 @@ class PullApply {
   /// Its POST timed out but committed (a "ghost commit"). Minting a v4 for
   /// the pulled row made a second local row for one record, and the push then
   /// adopted [serverName] into [local], breaking the unique `server_name`
-  /// index for ever (SPEC-0030 v1.1 H1). Three cases, by what the outbox says:
+  /// index for ever (SPEC-0030 v1.1 H1).
   ///
-  ///   * an INSERT is `in_flight` right now — only `server_name` is set; the
-  ///     running push concludes it (its lookup or the server's idempotent
-  ///     insert returns this same row). Returns false.
-  ///   * the record was edited after its last dispatch (`local_modified >
-  ///     last_attempt_at`, no dispatch recorded, or a non-INSERT row queued) —
-  ///     the local values are kept, `modified` takes the server's so
-  ///     `check_if_latest` passes, and the INSERT becomes a pending UPDATE of
-  ///     the server row. Returns false.
-  ///   * otherwise what the server holds is what this phone sent — the
-  ///     outbox rows are dropped and the caller overwrites the row with the
-  ///     server snapshot as `synced`. Returns true.
-  static Future<bool> _linkGhostCommit({
+  /// Never loses local data (v1.2 C1). The local values and child rows are
+  /// ALWAYS kept, and the server snapshot is not applied: there is no reliable
+  /// way to tell that the server already holds every local edit, because
+  /// `last_attempt_at` is stamped at the start of each dispatch even when the
+  /// attempt never reached the server. Instead the row takes [serverName] and
+  /// the server's `modified` (so the PUT passes `check_if_latest`), and each
+  /// queued INSERT becomes an UPDATE of that row. Only the operation changes:
+  /// a row's state and reason (an attachment hold, a conflict, a failure) are
+  /// left exactly as they were (v1.2 M2). The cost is one extra PUT.
+  ///
+  /// An INSERT that is `in_flight` right now is left wholly alone, without
+  /// even `server_name` (v1.2 M1): if that POST then fails, the next drain
+  /// must still run the pre-retry lookup, which it only does while
+  /// `server_name` is empty. The push's own lookup or adoption links it.
+  static Future<void> _linkGhostCommit({
     required Transaction txn,
     required String parentTable,
     required String doctype,
@@ -407,63 +408,22 @@ class PullApply {
       where: 'doctype = ? AND mobile_uuid = ?',
       whereArgs: [doctype, uuid],
     );
-    final inFlight = queued.any((q) => q['state'] == 'in_flight');
-    if (inFlight) {
-      await txn.update(
-        parentTable,
-        <String, Object?>{'server_name': serverName},
-        where: 'mobile_uuid = ?',
-        whereArgs: [uuid],
-      );
-      return false;
-    }
-    bool isInsert(Map<String, Object?> q) =>
-        q['operation'].toString().toUpperCase() == 'INSERT';
-    final lastAttempt = local['last_attempt_at'] as int?;
-    final localModified = local['local_modified'] as int? ?? 0;
-    final editsPending =
-        lastAttempt == null ||
-        localModified > lastAttempt ||
-        queued.any((q) => !isInsert(q));
-    if (!editsPending) {
-      await txn.delete(
-        'outbox',
-        where: 'doctype = ? AND mobile_uuid = ?',
-        whereArgs: [doctype, uuid],
-      );
-      return true;
-    }
+    if (queued.any((q) => q['state'] == 'in_flight')) return;
     await txn.update(
       parentTable,
-      <String, Object?>{
-        'server_name': serverName,
-        'modified': serverModified,
-        'sync_status': 'dirty',
-      },
+      <String, Object?>{'server_name': serverName, 'modified': serverModified},
       where: 'mobile_uuid = ?',
       whereArgs: [uuid],
     );
-    final hasUpdateQueued = queued.any((q) => !isInsert(q));
-    for (final q in queued.where(isInsert)) {
-      if (hasUpdateQueued) {
-        // An UPDATE already carries the edits; the INSERT is now redundant.
-        await txn.delete('outbox', where: 'id = ?', whereArgs: [q['id']]);
-      } else {
-        await txn.update(
-          'outbox',
-          <String, Object?>{
-            'operation': 'UPDATE',
-            'state': 'pending',
-            'error_code': null,
-            'error_message': null,
-            'attempts': 0,
-          },
-          where: 'id = ?',
-          whereArgs: [q['id']],
-        );
-      }
+    for (final q in queued) {
+      if (q['operation'].toString().toUpperCase() != 'INSERT') continue;
+      await txn.update(
+        'outbox',
+        <String, Object?>{'operation': 'UPDATE'},
+        where: 'id = ?',
+        whereArgs: [q['id']],
+      );
     }
-    return false;
   }
 
   /// The `mobile_uuid` for a parent row this device has never held.
