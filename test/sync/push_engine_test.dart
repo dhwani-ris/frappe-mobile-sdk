@@ -423,6 +423,50 @@ void main() {
   });
 
   test(
+    'SDK_TIMESTAMP_OWN_WRITE_SYNCED (v1.7): a lost PUT reply whose write landed '
+    'is written back as synced, not a conflict',
+    () async {
+      await db.update(
+        'docs__customer',
+        {
+          'server_name': 'CUST-1',
+          'modified': '2026-01-01',
+          'customer_name': 'LocalEdit',
+          'push_base_payload': null,
+        },
+        where: 'mobile_uuid=?',
+        whereArgs: ['u-c-1'],
+      );
+      await db.update(
+        'outbox',
+        {'operation': 'UPDATE'},
+        where: 'mobile_uuid=?',
+        whereArgs: ['u-c-1'],
+      );
+      var sendCalls = 0;
+      final engine = buildEngine(
+        send: (m, p, sn) async {
+          sendCalls++;
+          throw TimestampMismatchError(serverModified: '2026-01-02');
+        },
+        serverFetcher: (doctype, name) async => {
+          'name': 'CUST-1',
+          'modified': '2026-01-02',
+          'customer_name': 'LocalEdit',
+        },
+      );
+      await engine.runOnce();
+      expect(sendCalls, 1, reason: 'no second PUT: the server already has it');
+      expect(await outbox.findById(1), isNull, reason: 'outbox row done');
+      final doc = (await db.query('docs__customer',
+              where: 'mobile_uuid=?', whereArgs: ['u-c-1']))
+          .single;
+      expect(doc['sync_status'], 'synced');
+      expect(doc['modified'], '2026-01-02');
+    },
+  );
+
+  test(
     'TimestampMismatch with empty push_base_payload → markConflict (no auto-merge)',
     () async {
       // Regression for PR#36 review item #6 (claim 2). With an empty
@@ -467,7 +511,9 @@ void main() {
       );
       await engine.runOnce();
       expect(sendCalls, 1, reason: 'no auto-merge attempt with empty base');
-      expect(fetchCalls, 0, reason: 'no server refetch with empty base');
+      expect(fetchCalls, 1,
+          reason: 'v1.7: one refetch to see whether our write already landed; '
+              'the server differs, so it stays a conflict');
       final row = await outbox.findById(1);
       expect(row!.state, OutboxState.conflict);
       expect(row.errorCode, ErrorCode.TIMESTAMP_MISMATCH);
@@ -1073,6 +1119,34 @@ void main() {
   }
 
   group('adoptedDiffersFromLocal (SPEC-0030 v1.4)', () {
+    test('SDK_ADOPT_CHECK_NULL_IS_ZERO (v1.7): an empty number or Check equals 0', () {
+      for (final local in [null, '']) {
+        expect(
+          adoptedDiffersFromLocal(
+            {'application_filled': local, 'age': local},
+            {'application_filled': 0, 'age': 0},
+            numericFields: const {'application_filled', 'age'},
+          ),
+          isFalse,
+          reason: 'server stores NOT NULL DEFAULT 0; $local and 0 are one value',
+        );
+      }
+      expect(
+        adoptedDiffersFromLocal(
+          {'application_filled': null},
+          {'application_filled': 1},
+          numericFields: const {'application_filled'},
+        ),
+        isTrue,
+        reason: 'unticked vs ticked is a real difference',
+      );
+      expect(
+        adoptedDiffersFromLocal({'note': null}, {'note': '0'}),
+        isTrue,
+        reason: 'a text field keeps text semantics',
+      );
+    });
+
     test('type round-trips and bookkeeping are not edits', () {
       expect(
         adoptedDiffersFromLocal(

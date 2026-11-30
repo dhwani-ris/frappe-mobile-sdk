@@ -532,6 +532,25 @@ class PushEngine {
     }
   }
 
+  /// The payload [_dispatchOnce] would send for [row] now, for comparing with
+  /// the server (§8.9). Pending attachment markers are left as they are: a
+  /// marker never equals a server URL, which errs towards "differs".
+  Future<Map<String, Object?>> _outboundPayload(OutboxRow row) async {
+    final meta = await metaResolver(row.doctype);
+    final childMetas = await _childMetasFor(meta);
+    final parentTable =
+        await metaDao.getTableName(row.doctype) ??
+        normalizeDoctypeTableName(row.doctype);
+    return PayloadAssembler.assemble(
+      db: db,
+      row: row,
+      parentMeta: meta,
+      parentTable: parentTable,
+      childMetasByFieldname: childMetas,
+      resolveServerName: resolveServerName,
+    );
+  }
+
   /// [adoptedDiffersFromLocal] with the numeric fields taken from the
   /// doctype meta and each child table's meta (SPEC-0030 v1.6).
   Future<bool> _adoptedDiffers(
@@ -707,6 +726,15 @@ class PushEngine {
     // to the server value and a legacy row with many null columns would
     // lose the user's actual edits. Safer: surface to the user as a
     // conflict (Spec §5.5 — review item #6 claim 2).
+    // v1.7 (§8.9): first ask whether our write already landed. A PUT whose
+    // reply was lost commits on the server and moves its `modified`, so the
+    // retry carrying the old `modified` collides with our OWN write. When the
+    // server now holds exactly what we send, take its copy and stop.
+    final fresh = await serverFetcher(row.doctype, docServerName);
+    if (!await _adoptedDiffers(row, await _outboundPayload(row), fresh)) {
+      await _writeBack(row, fresh);
+      return;
+    }
     final basePayload = currentRow['push_base_payload'] as String?;
     if (basePayload == null || basePayload.isEmpty) {
       await outboxDao.markConflict(
@@ -716,7 +744,6 @@ class PushEngine {
       );
       return;
     }
-    final fresh = await serverFetcher(row.doctype, docServerName);
     final base = Map<String, Object?>.from(jsonDecode(basePayload) as Map);
     final merged = ThreeWayMerge.mergeFields(
       base: base,
@@ -1037,8 +1064,11 @@ bool adoptedDiffersFromLocal(
 
 bool _sameScalar(Object? a, Object? b, {required bool numeric}) {
   Object? norm(Object? v) {
-    if (v == null) return null;
-    if (v is String && v.isEmpty) return null;
+    // v1.7: Frappe stores number and Check columns NOT NULL DEFAULT 0, so an
+    // empty one and 0 are the same server value (QA r2: a cleared Check sent
+    // null over 0 and cost a PUT).
+    if (v == null) return numeric ? 0 : null;
+    if (v is String && v.isEmpty) return numeric ? 0 : null;
     if (numeric && v is bool) return v ? 1 : 0;
     return v;
   }
