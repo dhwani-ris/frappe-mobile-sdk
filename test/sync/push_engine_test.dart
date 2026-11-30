@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frappe_mobile_sdk/src/api/exceptions.dart';
 import 'package:frappe_mobile_sdk/src/sync/pull_apply.dart';
@@ -519,6 +520,49 @@ void main() {
           .single;
       expect(doc['sync_status'], 'synced');
       expect(doc['modified'], '2026-01-02');
+    });
+
+    test('SDK_TIMESTAMP_BASE_CLEAR_NOT_LANDED (ca, eb3dda8): with a base, a '
+        'field the user cleared since the base is compared, so a same-user '
+        'server write at the base values is NOT landed and the clear is re-sent',
+        () async {
+      await seed();
+      await db.update(
+        'docs__customer',
+        {
+          'push_base_payload': jsonEncode({
+            'customer_name': 'LocalEdit',
+            'father_name': 'Old',
+            'age': 1,
+          }),
+        },
+        where: 'mobile_uuid=?',
+        whereArgs: ['u-c-1'],
+      );
+      final payloads = <Map<String, dynamic>>[];
+      final engine = buildEngine(
+        customMeta: meta,
+        currentUser: () => 'surveyor@x',
+        send: (m, p, sn) async {
+          payloads.add(Map<String, dynamic>.from(p));
+          if (payloads.length == 1) {
+            throw TimestampMismatchError(serverModified: '2026-01-02');
+          }
+          return {'name': 'CUST-1', 'modified': '2026-01-03'};
+        },
+        serverFetcher: (_, _) async => {
+          'name': 'CUST-1',
+          'modified': '2026-01-02',
+          'modified_by': 'surveyor@x',
+          'customer_name': 'LocalEdit',
+          'father_name': 'Old',
+          'age': 1,
+        },
+      );
+      await engine.runOnce();
+      expect(payloads.length, 2, reason: 'merged and re-sent, not judged landed');
+      expect(payloads.last['father_name'], isNull, reason: 'the clear is sent');
+      expect(payloads.last['age'] ?? 0, 0, reason: 'the untick is sent');
     });
 
     test('SDK_TIMESTAMP_OTHER_WRITER_CONFLICTS: someone else wrote last -> '

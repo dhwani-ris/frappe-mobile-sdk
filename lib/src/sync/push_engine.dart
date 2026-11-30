@@ -590,16 +590,48 @@ class PushEngine {
       final meta = await metaResolver(row.doctype);
       final numeric = numericFieldnamesOf(meta);
       final payload = await _outboundPayload(row);
+      // Base-aware (ca review of eb3dda8): with a pre-edit snapshot, a field
+      // sent empty is skipped only when it was empty in the base too (the
+      // server may have filled it). One the user cleared since the base stays
+      // in the compare, so it differs and goes to the merge, which re-sends
+      // the clear. Without a base every sent-empty field is skipped (the
+      // accepted residual, §8.9).
+      final base = await _pushBase(row);
+      bool skip(String key, Object? value) {
+        final isNumeric = numeric.contains(key);
+        if (!_sentEmpty(value, numeric: isNumeric)) return false;
+        if (base == null) return true;
+        return _sentEmpty(base[key], numeric: isNumeric);
+      }
+
       final sent = <String, Object?>{
         for (final e in payload.entries)
-          if (!_sentEmpty(e.value, numeric: numeric.contains(e.key)))
-            e.key: e.value,
+          if (!skip(e.key, e.value)) e.key: e.value,
       };
       return !await _adoptedDiffers(row, sent, fresh);
     } catch (e) {
       debugPrint('PushEngine: post-417 compare failed — $e');
       return false;
     }
+  }
+
+  /// The row's `push_base_payload` (pre-edit snapshot), or null.
+  Future<Map<String, Object?>?> _pushBase(OutboxRow row) async {
+    final parentTable =
+        await metaDao.getTableName(row.doctype) ??
+        normalizeDoctypeTableName(row.doctype);
+    final rows = await db.query(
+      parentTable,
+      columns: ['push_base_payload'],
+      where: 'mobile_uuid = ?',
+      whereArgs: [row.mobileUuid],
+      limit: 1,
+    );
+    final raw = rows.isEmpty
+        ? null
+        : rows.first['push_base_payload'] as String?;
+    if (raw == null || raw.isEmpty) return null;
+    return Map<String, Object?>.from(jsonDecode(raw) as Map);
   }
 
   static bool _sentEmpty(Object? v, {required bool numeric}) {
