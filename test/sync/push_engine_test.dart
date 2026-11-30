@@ -87,6 +87,7 @@ void main() {
     DocTypeMeta? customMeta,
     IdempotencyStrategy? idempotencyStrategy,
     WriteQueue Function(String doctype)? writeQueueResolver,
+    String? Function()? currentUser,
   }) {
     return PushEngine(
       db: db,
@@ -112,6 +113,7 @@ void main() {
           (_, _) async =>
               throw StateError('serverFetcher not expected in this test'),
       serverLookupByUuid: serverLookupByUuid,
+      currentUser: currentUser,
       resolveServerName: (doctype, uuid) async {
         // Resolve via the in-memory DB's table for this doctype.
         final tn = await metaDao.getTableName(doctype);
@@ -465,6 +467,74 @@ void main() {
       expect(doc['modified'], '2026-01-02');
     },
   );
+
+  group('v1.7 QA r2 on RC: server-filled empties', () {
+    final meta = DocTypeMeta(
+      name: 'Customer',
+      autoname: 'field:mobile_uuid',
+      fields: [
+        f('customer_name', 'Data'),
+        f('father_name', 'Data'),
+        f('age', 'Int'),
+      ],
+    );
+    Future<void> seed() async {
+      await db.execute('ALTER TABLE docs__customer ADD COLUMN father_name TEXT');
+      await db.execute('ALTER TABLE docs__customer ADD COLUMN age INTEGER');
+      await db.update(
+        'docs__customer',
+        {'server_name': 'CUST-1', 'modified': '2026-01-01',
+         'customer_name': 'LocalEdit', 'father_name': null, 'age': null,
+         'push_base_payload': null},
+        where: 'mobile_uuid=?',
+        whereArgs: ['u-c-1'],
+      );
+      await db.update('outbox', {'operation': 'UPDATE'},
+          where: 'mobile_uuid=?', whereArgs: ['u-c-1']);
+    }
+
+    Map<String, dynamic> server(String modifiedBy) => {
+      'name': 'CUST-1',
+      'modified': '2026-01-02',
+      'modified_by': modifiedBy,
+      'customer_name': 'LocalEdit',
+      'father_name': 'Filled by the server from the Member',
+      'age': 36,
+    };
+
+    test('SDK_TIMESTAMP_SERVER_FILLED_EMPTIES_SYNCED: our write landed and the '
+        'server filled fields we left empty -> synced', () async {
+      await seed();
+      final engine = buildEngine(
+        customMeta: meta,
+        currentUser: () => 'surveyor@x',
+        send: (m, p, sn) async =>
+            throw TimestampMismatchError(serverModified: '2026-01-02'),
+        serverFetcher: (_, _) async => server('surveyor@x'),
+      );
+      await engine.runOnce();
+      expect(await outbox.findById(1), isNull);
+      final doc = (await db.query('docs__customer',
+              where: 'mobile_uuid=?', whereArgs: ['u-c-1']))
+          .single;
+      expect(doc['sync_status'], 'synced');
+      expect(doc['modified'], '2026-01-02');
+    });
+
+    test('SDK_TIMESTAMP_OTHER_WRITER_CONFLICTS: someone else wrote last -> '
+        'still a conflict, never silently synced', () async {
+      await seed();
+      final engine = buildEngine(
+        customMeta: meta,
+        currentUser: () => 'surveyor@x',
+        send: (m, p, sn) async =>
+            throw TimestampMismatchError(serverModified: '2026-01-02'),
+        serverFetcher: (_, _) async => server('manager@x'),
+      );
+      await engine.runOnce();
+      expect((await outbox.findById(1))!.state, OutboxState.conflict);
+    });
+  });
 
   test(
     'SDK_TIMESTAMP_REFETCH_FAILURE_IS_TRANSIENT (v1.7 review): a failed refetch '

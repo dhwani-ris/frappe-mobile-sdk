@@ -87,6 +87,10 @@ class PushEngine {
   final PushHttpSendFn send;
   final PushServerFetchFn serverFetcher;
   final PushServerLookupByUuidFn? serverLookupByUuid;
+
+  /// The signed-in user, when known (§8.9): a TimestampMismatch is only our
+  /// own lost write when the server's last writer is us.
+  final String? Function()? currentUser;
   final ResolveServerNameFn resolveServerName;
   final AttachmentUploadFn attachmentUploader;
   final DependenciesForRowFn dependencyScanner;
@@ -124,6 +128,7 @@ class PushEngine {
     required this.send,
     required this.serverFetcher,
     this.serverLookupByUuid,
+    this.currentUser,
     required this.resolveServerName,
     required this.attachmentUploader,
     DependenciesForRowFn? dependencyScanner,
@@ -562,15 +567,46 @@ class PushEngine {
     }
   }
 
-  /// Whether our outbound payload differs from [fresh]; a failure to build or
-  /// compare it counts as "differs", the safe direction.
-  Future<bool> _differsSafely(OutboxRow row, Map<String, dynamic> fresh) async {
+  /// Whether [fresh] is our own write whose reply was lost (§8.9): the last
+  /// writer is us (when both are known) and every field we send non-empty
+  /// matches. A field we send empty (null, "", or 0 on a number/Check) is
+  /// skipped: the server may fill it on save (e.g. the Member mirror fills an
+  /// empty one), so a server value there is not someone else's edit. A failure
+  /// to build or compare counts as "not landed", the safe direction.
+  Future<bool> _ownWriteLandedSafely(
+    OutboxRow row,
+    Map<String, dynamic> fresh,
+  ) async {
     try {
-      return await _adoptedDiffers(row, await _outboundPayload(row), fresh);
+      final me = currentUser?.call();
+      final lastWriter = fresh['modified_by']?.toString();
+      if (me != null &&
+          me.isNotEmpty &&
+          lastWriter != null &&
+          lastWriter.isNotEmpty &&
+          lastWriter.toLowerCase() != me.toLowerCase()) {
+        return false;
+      }
+      final meta = await metaResolver(row.doctype);
+      final numeric = numericFieldnamesOf(meta);
+      final payload = await _outboundPayload(row);
+      final sent = <String, Object?>{
+        for (final e in payload.entries)
+          if (!_sentEmpty(e.value, numeric: numeric.contains(e.key)))
+            e.key: e.value,
+      };
+      return !await _adoptedDiffers(row, sent, fresh);
     } catch (e) {
       debugPrint('PushEngine: post-417 compare failed — $e');
-      return true;
+      return false;
     }
+  }
+
+  static bool _sentEmpty(Object? v, {required bool numeric}) {
+    if (v == null) return true;
+    if (v is String && v.isEmpty) return true;
+    if (numeric && (v == 0 || v == false || v == '0')) return true;
+    return false;
   }
 
   /// The payload [_dispatchOnce] would send for [row] now, for comparing with
@@ -801,7 +837,7 @@ class PushEngine {
       );
       return;
     }
-    if (fresh != null && !await _differsSafely(row, fresh)) {
+    if (fresh != null && await _ownWriteLandedSafely(row, fresh)) {
       await _writeBack(row, fresh);
       return;
     }

@@ -240,6 +240,7 @@ class SyncEngineBuilder {
       send: send,
       serverFetcher: serverFetcher,
       serverLookupByUuid: serverLookupByUuid,
+      currentUser: currentUser,
       resolveServerName: resolveServerName,
       attachmentUploader: attachmentUploader,
       writeQueueResolver: writeQueueResolver,
