@@ -532,6 +532,47 @@ class PushEngine {
     }
   }
 
+  /// [serverFetcher] for the post-417 check: a [FrappeException] is
+  /// translated, so a transient failure surfaces as [NetworkError] /
+  /// [TimeoutError] / [AuthError]; any other failure returns null (the caller
+  /// then takes the pre-v1.7 path).
+  Future<Map<String, dynamic>?> _refetchAfterMismatch(
+    String doctype,
+    String serverName,
+  ) async {
+    try {
+      return await serverFetcher(doctype, serverName);
+    } on FrappeException catch (e) {
+      final translated = translateFrappeException(e);
+      if (translated is NetworkError ||
+          translated is TimeoutError ||
+          translated is AuthError) {
+        throw translated;
+      }
+      return null;
+    } on NetworkError {
+      rethrow;
+    } on TimeoutError {
+      rethrow;
+    } on AuthError {
+      rethrow;
+    } catch (e) {
+      debugPrint('PushEngine: post-417 refetch failed — $e');
+      return null;
+    }
+  }
+
+  /// Whether our outbound payload differs from [fresh]; a failure to build or
+  /// compare it counts as "differs", the safe direction.
+  Future<bool> _differsSafely(OutboxRow row, Map<String, dynamic> fresh) async {
+    try {
+      return await _adoptedDiffers(row, await _outboundPayload(row), fresh);
+    } catch (e) {
+      debugPrint('PushEngine: post-417 compare failed — $e');
+      return true;
+    }
+  }
+
   /// The payload [_dispatchOnce] would send for [row] now, for comparing with
   /// the server (§8.9). Pending attachment markers are left as they are: a
   /// marker never equals a server URL, which errs towards "differs".
@@ -730,13 +771,42 @@ class PushEngine {
     // reply was lost commits on the server and moves its `modified`, so the
     // retry carrying the old `modified` collides with our OWN write. When the
     // server now holds exactly what we send, take its copy and stop.
-    final fresh = await serverFetcher(row.doctype, docServerName);
-    if (!await _adoptedDiffers(row, await _outboundPayload(row), fresh)) {
+    //
+    // The refetch runs inside `_process`'s TimestampMismatch handler, where a
+    // throw would escape `_process` and abort the whole drain (ca, v1.7
+    // review). A network, timeout or auth failure is marked transient, as a
+    // failed send is; any other failure falls back to the pre-v1.7 path.
+    final Map<String, dynamic>? fresh;
+    try {
+      fresh = await _refetchAfterMismatch(row.doctype, docServerName);
+    } on NetworkError catch (e) {
+      await outboxDao.markFailed(
+        row.id,
+        errorCode: ErrorCode.NETWORK,
+        errorMessage: e.message,
+      );
+      return;
+    } on TimeoutError catch (e) {
+      await outboxDao.markFailed(
+        row.id,
+        errorCode: ErrorCode.TIMEOUT,
+        errorMessage: e.message,
+      );
+      return;
+    } on AuthError catch (e) {
+      await outboxDao.markFailed(
+        row.id,
+        errorCode: ErrorCode.AUTH,
+        errorMessage: e.message,
+      );
+      return;
+    }
+    if (fresh != null && !await _differsSafely(row, fresh)) {
       await _writeBack(row, fresh);
       return;
     }
     final basePayload = currentRow['push_base_payload'] as String?;
-    if (basePayload == null || basePayload.isEmpty) {
+    if (basePayload == null || basePayload.isEmpty || fresh == null) {
       await outboxDao.markConflict(
         row.id,
         errorMessage:

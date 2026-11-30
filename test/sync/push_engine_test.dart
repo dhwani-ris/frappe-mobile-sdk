@@ -467,6 +467,51 @@ void main() {
   );
 
   test(
+    'SDK_TIMESTAMP_REFETCH_FAILURE_IS_TRANSIENT (v1.7 review): a failed refetch '
+    'after a 417 leaves the row failed (NETWORK) and the drain goes on',
+    () async {
+      await db.update(
+        'docs__customer',
+        {'server_name': 'CUST-1', 'modified': '2026-01-01',
+         'customer_name': 'LocalEdit', 'push_base_payload': null},
+        where: 'mobile_uuid=?',
+        whereArgs: ['u-c-1'],
+      );
+      await db.update('outbox', {'operation': 'UPDATE'},
+          where: 'mobile_uuid=?', whereArgs: ['u-c-1']);
+      await db.insert('docs__customer', {
+        'mobile_uuid': 'u-c-2',
+        'sync_status': 'dirty',
+        'local_modified': 1,
+        'customer_name': 'Sibling',
+      });
+      await outbox.insertPending(
+        doctype: 'Customer',
+        mobileUuid: 'u-c-2',
+        operation: OutboxOperation.insert,
+      );
+      final engine = buildEngine(
+        send: (m, p, sn) async {
+          if (p['mobile_uuid'] == 'u-c-1' || sn == 'CUST-1') {
+            throw TimestampMismatchError(serverModified: '2026-01-02');
+          }
+          return {'name': 'CUST-2', 'modified': '2026-01-03'};
+        },
+        serverFetcher: (doctype, name) async =>
+            throw NetworkError(message: 'flaky GET'),
+      );
+      await engine.runOnce(); // must not throw
+      final row = await outbox.findById(1);
+      expect(row!.state, OutboxState.failed);
+      expect(row.errorCode, ErrorCode.NETWORK);
+      final sibling = (await db.query('docs__customer',
+              where: 'mobile_uuid=?', whereArgs: ['u-c-2']))
+          .single;
+      expect(sibling['server_name'], 'CUST-2', reason: 'the drain went on');
+    },
+  );
+
+  test(
     'TimestampMismatch with empty push_base_payload → markConflict (no auto-merge)',
     () async {
       // Regression for PR#36 review item #6 (claim 2). With an empty
