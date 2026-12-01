@@ -152,40 +152,12 @@ class PushEngine {
   Future<void> runOnce() async {
     notifier.value = notifier.value.copyWith(isPushing: true);
     try {
-      // Resume any in_flight rows left over from a crash mid-dispatch.
-      await outboxDao.resetInFlightToPending();
-
-      // Supersede pass — for any (doctype, mobile_uuid, operation) tuple
-      // with both a `failed` row AND a newer `pending` row, delete the
-      // older failed row directly. Keeps the outbox a true pending-work-
-      // only table (Invariant 2) and avoids a redundant retry that the
-      // newer pending row already covers.
-      await db.execute('''
-        DELETE FROM outbox
-         WHERE id IN (
-           SELECT older.id
-             FROM outbox older
-             JOIN outbox newer
-               ON older.doctype     = newer.doctype
-              AND older.mobile_uuid = newer.mobile_uuid
-              AND older.operation   = newer.operation
-              AND older.state       = '${OutboxState.failed.wireName}'
-              AND newer.state       = '${OutboxState.pending.wireName}'
-              AND older.created_at  < newer.created_at
-         )
-      ''');
-
-      // Auto-requeue transient failures (NETWORK / TIMEOUT / AUTH / UNKNOWN
-      // under the attempt cap) so field devices recover without a manual
-      // retry. Runs AFTER the supersede pass so a superseded `failed` row is
-      // deleted first and never becomes a second pending row (double-dispatch).
-      await outboxDao.resetTransientFailedToPending(
-        maxAttempts: maxAutoRetryAttempts,
+      // Resume in-flight rows, delete superseded failed rows, re-queue
+      // transient failures, release upstream-blocked rows — one ordered set
+      // the host app also runs before its own gate (SPEC-0030 v1.8.1).
+      await outboxDao.prepareForDrain(
+        maxAutoRetryAttempts: maxAutoRetryAttempts,
       );
-
-      // Release rows blocked only by a then-unsynced Link parent so they run
-      // in their tier after the parent; an unsynced parent re-blocks them.
-      await outboxDao.releaseBlockedByUpstream();
 
       final pending = await outboxDao.findByState(OutboxState.pending);
       if (pending.isEmpty) return;

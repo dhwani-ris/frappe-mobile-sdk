@@ -300,6 +300,43 @@ class OutboxDao {
     return out;
   }
 
+  /// The ordered outbox state moves every drain starts with (SPEC-0030
+  /// v1.8.1): resume in-flight rows; delete a `failed` row superseded by a
+  /// newer `pending` row for the same (doctype, mobile_uuid, operation);
+  /// re-queue transient failures under [maxAutoRetryAttempts]; release rows
+  /// blocked only by an unsynced Link parent. `PushEngine.runOnce` runs it,
+  /// and a host app with a pre-dispatch gate runs it BEFORE that gate so the
+  /// gate sees every row the drain will send (nothing is released after it).
+  Future<void> prepareForDrain({required int maxAutoRetryAttempts}) async {
+    await resetInFlightToPending();
+    await deleteSupersededFailed();
+    await resetTransientFailedToPending(maxAttempts: maxAutoRetryAttempts);
+    await releaseBlockedByUpstream();
+  }
+
+  /// Deletes each `failed` row that a newer `pending` row for the same
+  /// (doctype, mobile_uuid, operation) already covers, so re-queuing failures
+  /// never dispatches a record twice. Outbox rows only; no record data.
+  Future<int> deleteSupersededFailed() {
+    return _db.rawDelete(
+      '''
+      DELETE FROM outbox
+       WHERE id IN (
+         SELECT older.id
+           FROM outbox older
+           JOIN outbox newer
+             ON older.doctype     = newer.doctype
+            AND older.mobile_uuid = newer.mobile_uuid
+            AND older.operation   = newer.operation
+            AND older.state       = ?
+            AND newer.state       = ?
+            AND older.created_at  < newer.created_at
+       )
+    ''',
+      <Object?>[OutboxState.failed.wireName, OutboxState.pending.wireName],
+    );
+  }
+
   Future<int> resetInFlightToPending() async {
     return _db.update(
       'outbox',
