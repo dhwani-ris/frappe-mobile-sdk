@@ -307,6 +307,9 @@ class OutboxDao {
   /// blocked only by an unsynced Link parent. `PushEngine.runOnce` runs it,
   /// and a host app with a pre-dispatch gate runs it BEFORE that gate so the
   /// gate sees every row the drain will send (nothing is released after it).
+  /// Call it only where no other drain can be running (inside the host's
+  /// single sync turn): it resumes `in_flight` rows, so a concurrent drain's
+  /// row would be sent twice.
   Future<void> prepareForDrain({required int maxAutoRetryAttempts}) async {
     await resetInFlightToPending();
     await deleteSupersededFailed();
