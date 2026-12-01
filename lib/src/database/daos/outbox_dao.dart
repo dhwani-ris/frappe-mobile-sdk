@@ -340,6 +340,25 @@ class OutboxDao {
     );
   }
 
+  /// Releases rows blocked only because a Link parent had no `server_name`
+  /// yet (SPEC-0030 §8.10), so they are dispatched again after the parent.
+  /// A parent that is still unsynced makes `UuidRewriter` re-block the row,
+  /// so nothing is sent early. Matches exactly the message `UuidRewriter`'s
+  /// `BlockedByUpstream` writes via [markBlocked] — the bare
+  /// `BlockedByUpstream field=… target=…` with no ` — <reason>` suffix.
+  /// Never touched: the app's own holds (`attachment_pending`, …) and an
+  /// `AttachmentPipeline` upload failure, which always carries a reason.
+  /// GLOB, not LIKE: case-sensitive and `_` is literal. Returns the count.
+  Future<int> releaseBlockedByUpstream() {
+    return _db.rawUpdate(
+      'UPDATE outbox SET state = ?, error_message = NULL '
+      'WHERE state = ? '
+      "  AND error_message GLOB 'BlockedByUpstream field=* target=*' "
+      "  AND error_message NOT GLOB '* — *'",
+      <Object?>[OutboxState.pending.wireName, OutboxState.blocked.wireName],
+    );
+  }
+
   /// Flips a row in any non-pending state back to `pending` so the push
   /// engine picks it up on the next drain. Clears `error_code` /
   /// `error_message` so retries start with a fresh slate. Used by

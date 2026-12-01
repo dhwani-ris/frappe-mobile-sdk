@@ -70,8 +70,9 @@ typedef PushServerLookupByUuidFn =
 ///   ThreeWayMerge against ours and the outbox payload's base, persist
 ///   merged values, retry the row exactly once. Exhausted → `markConflict`.
 /// - `LinkExistsError` (DELETE): `markFailed` with structured JSON.
-/// - `BlockedByUpstream`: `markBlocked` (retried on next run after upstream
-///   completes).
+/// - `BlockedByUpstream`: `markBlocked`. An unsynced-Link-parent block is
+///   released at the start of every run (`releaseBlockedByUpstream`); an
+///   attachment-upload block waits for a user retry.
 /// - `ServerRejection` (permission/validation/mandatory): `markFailed`
 ///   with the corresponding ErrorCode.
 class PushEngine {
@@ -181,6 +182,10 @@ class PushEngine {
       await outboxDao.resetTransientFailedToPending(
         maxAttempts: maxAutoRetryAttempts,
       );
+
+      // Release rows blocked only by a then-unsynced Link parent so they run
+      // in their tier after the parent; an unsynced parent re-blocks them.
+      await outboxDao.releaseBlockedByUpstream();
 
       final pending = await outboxDao.findByState(OutboxState.pending);
       if (pending.isEmpty) return;
