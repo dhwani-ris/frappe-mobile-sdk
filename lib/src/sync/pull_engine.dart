@@ -16,6 +16,7 @@ import '../models/meta_resolver.dart';
 import 'cursor.dart';
 import 'pull_apply.dart';
 import 'pull_page_fetcher.dart';
+import 'push_error.dart' show isGatewayStatus;
 import 'sync_state.dart';
 import 'sync_state_notifier.dart';
 
@@ -104,32 +105,40 @@ class PullEngine {
   }) async {
     notifier.value = notifier.value.copyWith(isPulling: true);
     final deferred = <String>{};
+    final failed = <String>{};
+    var finished = false;
     try {
       final futures = <Future<void>>[];
       for (final dt in closure.doctypes) {
         if (closure.childDoctypes.contains(dt)) continue;
         if (allowedDoctypes != null && !allowedDoctypes.contains(dt)) continue;
         futures.add(
-          pool.submit<void>(() => _runDoctype(dt, closure, deferred)),
+          pool.submit<void>(() => _runDoctype(dt, closure, deferred, failed)),
         );
       }
       await Future.wait(futures);
+      finished = true;
       return deferred;
     } finally {
-      // Always reset `isPulling` and stamp `lastSyncAt` — without this,
-      // an unhandled error in any worker (or the closure walk itself)
-      // would leave the notifier showing "syncing…" forever.
+      // Always reset `isPulling` — without this, an unhandled error in any
+      // worker (or the closure walk itself) would leave the notifier showing
+      // "syncing…" forever. `lastSyncAt` moves only when the pull worked, so a
+      // host never shows "synced just now" while the server is out of reach.
       notifier.value = notifier.value.copyWith(
         isPulling: false,
-        lastSyncAt: DateTime.now().toUtc(),
+        lastSyncAt: finished && failed.isEmpty ? DateTime.now().toUtc() : null,
       );
     }
   }
 
+  /// Adds [doctype] to [failed] when the pull did not work, unless the server
+  /// refuses the doctype for good, or answers that its definition cannot be
+  /// had: that would keep `lastSyncAt` from ever moving again.
   Future<void> _runDoctype(
     String doctype,
     ClosureResult closure,
     Set<String> deferred,
+    Set<String> failed,
   ) async {
     if (await outboxDao.hasActivePushFor(doctype)) {
       // Dart's main isolate is single-threaded so add() on a shared Set
@@ -170,6 +179,7 @@ class PullEngine {
       //     leaves the doctype in the closure, so it is re-requested and
       //     re-refused on every single sweep, forever.
       //
+      if (!_isServerAnswer(e)) failed.add(doctype);
       // A terminal failure gets the specific reason; anything transient keeps
       // the generic one and stays in the set so the next sweep retries it.
       if (_isTerminalPullFailure(e) &&
@@ -442,6 +452,7 @@ class PullEngine {
       // current progress so the UI can show partial counts; full retry
       // happens on next pull cycle.
       sdkLog('PullEngine.pull($doctype) failed mid-pull — $e\n$st');
+      if (!_isTerminalPullFailure(e)) failed.add(doctype);
       // A 403 is the server declining to read this doctype at all, which is an
       // EXPECTED steady state rather than a fault: the closure pull is no longer
       // gated on client-side `canRead` (reference masters can carry can_read=0
@@ -521,6 +532,16 @@ class PullEngine {
     }
     return false;
   }
+
+  /// The application itself answered, so asking again gives the same error.
+  /// False for a lost connection, a gateway, an expired session and any fault
+  /// on the device.
+  static bool _isServerAnswer(Object e) =>
+      e is FrappeException &&
+      e is! NetworkException &&
+      e.statusCode != null &&
+      e.statusCode != 401 &&
+      !isGatewayStatus(e.statusCode);
 
   /// Short, user-facing reason for skipping a doctype during sync — surfaced on
   /// [SyncState.failedMetaSyncs] so the UI can tell the user WHY an item was

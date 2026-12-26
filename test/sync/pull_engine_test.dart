@@ -1235,6 +1235,83 @@ void main() {
     });
   });
 
+  group('the last sync time (#149)', () {
+    final earlier = DateTime.utc(2026);
+
+    Future<SyncState> pullAnswering(
+      Future<List<Map<String, dynamic>>> Function() answer, {
+      Object? metaError,
+    }) async {
+      final notifier = SyncStateNotifier()
+        ..value = SyncState.initial.copyWith(lastSyncAt: earlier);
+      await PullEngine(
+        db: db,
+        metaDao: metaDao,
+        outboxDao: OutboxDao(db),
+        pool: ConcurrencyPool(maxConcurrent: 2),
+        fetcher: PullPageFetcher(listHttp: rowsFake((_, _) => answer())),
+        pageSize: 500,
+        notifier: notifier,
+        metaResolver: (dt) async => metaError != null
+            ? throw metaError
+            : DocTypeMeta(name: dt, fields: [f('customer_name', 'Data')]),
+      ).run(
+        const ClosureResult(
+          doctypes: ['Customer'],
+          graph: {},
+          childDoctypes: {},
+          warnings: [],
+        ),
+      );
+      return notifier.value;
+    }
+
+    test('stays as it was when the server cannot be reached', () async {
+      final state = await pullAnswering(
+        () async => throw NetworkException('no route to host'),
+      );
+      expect(state.lastSyncAt, earlier);
+      expect(state.isPulling, isFalse);
+    });
+
+    test('stays as it was when a form definition cannot be read', () async {
+      final state = await pullAnswering(
+        () async => const [],
+        metaError: NetworkException('no route to host'),
+      );
+      expect(state.lastSyncAt, earlier);
+    });
+
+    test('stays as it was when the data of a form cannot be read', () async {
+      final state = await pullAnswering(
+        () async => throw ValidationException('Field not permitted in query'),
+      );
+      expect(state.lastSyncAt, earlier);
+    });
+
+    test('moves when the server has no such form: that does not change by '
+        'syncing again', () async {
+      final state = await pullAnswering(
+        () async => const [],
+        metaError: ApiException('Not found', 404),
+      );
+      expect(state.lastSyncAt!.isAfter(earlier), isTrue);
+    });
+
+    test('moves when the pull worked', () async {
+      final state = await pullAnswering(() async => const []);
+      expect(state.lastSyncAt!.isAfter(earlier), isTrue);
+    });
+
+    test('moves when a doctype is refused for good: it would never move '
+        'again otherwise', () async {
+      final state = await pullAnswering(
+        () async => throw ApiException('Not permitted', 403),
+      );
+      expect(state.lastSyncAt!.isAfter(earlier), isTrue);
+    });
+  });
+
   group('demotion out of the mobile-form set is narrow', () {
     const closure = ClosureResult(
       doctypes: ['Customer'],

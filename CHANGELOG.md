@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Saving while a photo is still uploading:** `FormScreen`'s Save and a child-table row's Save show a spinner and are off while the form waits. The wait now ends after 6 minutes even if the work has not, and the form saves as the fields stand. The SDK's own upload gives up after 5 minutes and the photo is then kept as a local file queued at save, so the bound only cuts work with no limit of its own, such as a host `uploadFile` without a timeout. A later Save waits again.
 - **The `image` constraint is `^4.10.1`**, the version the photo shrink was tested with (was `^4.2.0`). The package reads the EXIF and encodes the JPEG; the decode and resize run in Flutter's engine (`dart:ui`).
 - **`OfflineRepository.getDirtyDocuments()`, `SyncService.getSyncStats()` and `UnifiedResolver.count()` now throw when the local database cannot be read.** They used to return an empty list or 0. A table that does not exist yet still counts as 0, and a doctype without one is still skipped. If your app calls these outside a `try`, handle the error.
+- **Rows that failed because the server could not be reached are sent again by the next push.** So are rows that waited for another record or for a file. They used to wait for "Retry all" or a new save. A record the server refused, or whose file it refused, still waits for the user. Answers 429, 502, 503 and 504 now count as "could not be reached". ([#164])
+- **`SyncState.lastSyncAt` moves only when the pull worked.** It used to move after every pull, also when nothing came down. A doctype the server refuses for good, or no longer has, does not hold it back. ([#149])
+- **A child row in a push now carries the row's server `name`**, and `idx` starts at 1. Servers keep the row in place of deleting and creating it again. A `payloadTransformer` that rebuilds child rows should keep `name`. ([#165])
 
 ### Fixed
 
@@ -35,6 +38,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`MobileHomeScreen` no longer discards unsynced work after one "Are you sure?".** Its Logout wiped every table and every staged attachment without checking for unsynced records. It now counts them first, offers "Sync now", and asks the user to type LOGOUT before discarding any. With nothing unsynced, the question is the same as before.
 - **A failed local read no longer shows "All documents synced".** `OfflineRepository.getDirtyDocuments()` returned an empty list when the database could not be read, and `SyncStatusScreen` showed a green tick for it. The screen now says that the records could not be read and offers "Try again". On `MobileHomeScreen`, a doctype that could not be counted shows an error in place of "all synced" or "No records yet".
 - **A document deleted while one of its attachments was still queued is now deleted on the server.** The delete failed every time with "Unresolved attachment marker", so the document stayed on the server.
+- **A field added to a child table on the server never reached the device.** Child table definitions came with their form but were not stored, so the device kept the first copy for ever and dropped the new field when it pulled. They are now stored with the form, and the local table gets the new columns. A device that was set up by an older version fetches its forms once more to catch up. Records that are already on the device show the new field after they are pulled again. ([#181])
+- **`MetaService.ensureUpToDate` reported a new field but did not add its column**, so the next pull or save of that doctype failed. ([#146])
+- A new field whose name is an SQL keyword, such as `order` or `group`, could not be added to an existing local table.
+- **An edit made while the record's first push was running was lost.** It was queued as a second create, answered with the existing record and dropped. It is now sent as an update. ([#167])
+- **A create whose answer was lost could be parked as refused, or make a second record.** Before it sends a create again, the push asks the server whether the record is already there. If the user has corrected the record since, the correction is sent as an update. `CreateIdempotencyGuard` treats `UniqueValidationError` the same way. ([#169], and the offline half of [#170])
+- **An update wrote empty values over fields that the device had never received**, and an empty table deleted every row of that table on the server. Such fields are now left out. ([#175])
+- **Tree doctypes:** a push no longer sends `lft`, `rgt` and `old_parent`, which could put old tree positions back on the server. ([#176])
+- **Child rows could change their order on the server**, because rows were numbered from 0 and Frappe gives the first two the same position.
+- **Editing a child row emptied the values that the row's form does not show.** They are kept, as Desk does. ([#166])
+- **A read-only child row could not be scrolled, and its attachments could not be opened.** ([#192])
+- **Deleting a record that the server no longer has stayed in the queue for ever.** It now counts as done. ([#184])
 
 ## [2.0.0-beta.5] - 2026-10-24
 
@@ -150,7 +164,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The comment on Rating's re-tap-clears behaviour now cites Frappe Desk's Rating control instead of a client app's component. No code change.
-- The doc comments of `readCappedMediaBody` and `FormScreenStyle` are back on their own declarations; one had been left above `mediaFetchRequest`. No code change.
 
 ### Security
 
@@ -696,3 +709,17 @@ Major release: offline-first foundation, server-driven offline-mode toggle, and 
 
 [2.0.0]: https://github.com/dhwani-ris/frappe-mobile-sdk/releases/tag/v2.0.0
 [1.0.0]: https://github.com/dhwani-ris/frappe-mobile-sdk/releases/tag/v1.0.0
+
+[#146]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/146
+[#149]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/149
+[#164]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/164
+[#165]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/165
+[#166]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/166
+[#167]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/167
+[#169]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/169
+[#170]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/170
+[#175]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/175
+[#176]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/176
+[#181]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/181
+[#184]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/184
+[#192]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/192

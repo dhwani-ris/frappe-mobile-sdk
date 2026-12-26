@@ -14,12 +14,7 @@ import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 Map<String, dynamic> _f(String name, [String type = 'Data', String? options]) =>
-    {
-      'fieldname': name,
-      'fieldtype': type,
-      'label': name,
-      if (options != null) 'options': options,
-    };
+    {'fieldname': name, 'fieldtype': type, 'label': name, 'options': ?options};
 
 Map<String, dynamic> _meta(
   String name,
