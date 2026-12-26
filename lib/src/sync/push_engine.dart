@@ -1001,45 +1001,72 @@ class PushEngine {
     // never two bare `db.update` calls: a crash between them would leave
     // docs__ merged but the outbox row still `in_flight`, which would
     // mis-assemble the payload on the next drain.
+    final childMetas = await _childMetasFor(await metaResolver(row.doctype));
+    Future<void> persist(Transaction txn) async {
+      await txn.update(
+        parentTable,
+        mergedForUpdate,
+        where: 'mobile_uuid = ?',
+        whereArgs: [row.mobileUuid],
+      );
+      await _forgetDeletedChildNames(txn, row.mobileUuid, childMetas, fresh);
+      await txn.update(
+        'outbox',
+        outboxUpdate,
+        where: 'id = ?',
+        whereArgs: [row.id],
+      );
+    }
+
     if (writeQueueResolver != null) {
       final wq = _writeQueues.putIfAbsent(
         row.doctype,
         () => writeQueueResolver!(row.doctype),
       );
-      await wq.submit<void>((txn) async {
-        await txn.update(
-          parentTable,
-          mergedForUpdate,
-          where: 'mobile_uuid = ?',
-          whereArgs: [row.mobileUuid],
-        );
-        await txn.update(
-          'outbox',
-          outboxUpdate,
-          where: 'id = ?',
-          whereArgs: [row.id],
-        );
-      });
+      await wq.submit<void>(persist);
     } else {
-      await db.transaction((txn) async {
-        await txn.update(
-          parentTable,
-          mergedForUpdate,
-          where: 'mobile_uuid = ?',
-          whereArgs: [row.mobileUuid],
-        );
-        await txn.update(
-          'outbox',
-          outboxUpdate,
-          where: 'id = ?',
-          whereArgs: [row.id],
-        );
-      });
+      await db.transaction(persist);
     }
 
     final updated = await outboxDao.findById(row.id);
     if (updated != null) {
       await _process(updated, mergeAttempted: true);
+    }
+  }
+
+  /// Clears `server_name` on the local child rows that [fresh] no longer holds.
+  ///
+  /// The payload sends that name, and Frappe updates a child row by it without
+  /// checking that the row exists: the user's row would be lost silently.
+  /// Without a name it is inserted again, so the local list still wins.
+  Future<void> _forgetDeletedChildNames(
+    Transaction txn,
+    String parentUuid,
+    Map<String, ChildInfo> childMetas,
+    Map<String, dynamic> fresh,
+  ) async {
+    for (final entry in childMetas.entries) {
+      final table = entry.value.tableName;
+      if (!await sqliteTableExists(txn, table)) continue;
+      final onServer = {
+        for (final c in (fresh[entry.key] as List?) ?? const [])
+          if (c is Map) c['name']?.toString(),
+      };
+      final local = await txn.query(
+        table,
+        columns: ['mobile_uuid', 'server_name'],
+        where: 'parent_uuid = ? AND parentfield = ? AND server_name NOT NULL',
+        whereArgs: [parentUuid, entry.key],
+      );
+      for (final r in local) {
+        if (onServer.contains(r['server_name'])) continue;
+        await txn.update(
+          table,
+          <String, Object?>{'server_name': null},
+          where: 'mobile_uuid = ?',
+          whereArgs: [r['mobile_uuid']],
+        );
+      }
     }
   }
 

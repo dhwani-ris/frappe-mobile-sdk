@@ -117,8 +117,9 @@ void main() {
       final items = payload['items'] as List;
       expect(items.length, 2);
       expect(items[0]['item_code'], 'A');
-      expect(items[0]['idx'], 0);
-      expect(items[1]['idx'], 1);
+      // Frappe counts rows from 1.
+      expect(items[0]['idx'], 1);
+      expect(items[1]['idx'], 2);
     },
   );
 
@@ -328,6 +329,120 @@ void main() {
         isFalse,
         reason: 'a blank uuid must not reach a UNIQUE column',
       );
+    });
+  });
+
+  Future<Map<String, Object?>> payloadFor(
+    OutboxOperation op, {
+    DocTypeMeta? meta,
+    String table = 'docs__sales_order',
+    String uuid = 'u-so-1',
+  }) => PayloadAssembler.assemble(
+    db: db,
+    row: OutboxRow(
+      id: 1,
+      doctype: (meta ?? parentMeta).name,
+      mobileUuid: uuid,
+      operation: op,
+      state: OutboxState.pending,
+      retryCount: 0,
+      createdAt: DateTime.utc(2026, 1, 1),
+    ),
+    parentMeta: meta ?? parentMeta,
+    parentTable: table,
+    childMetasByFieldname: meta != null
+        ? const {}
+        : {'items': _ChildInfo('SO Item', childMeta, 'docs__so_item')},
+    resolveServerName: (_, _) async => null,
+  );
+
+  group('child rows the server already has (#165)', () {
+    setUp(
+      () => db.update(
+        'docs__so_item',
+        {'server_name': 'row-1'},
+        where: 'mobile_uuid = ?',
+        whereArgs: ['c-1'],
+      ),
+    );
+
+    for (final op in [
+      OutboxOperation.update,
+      OutboxOperation.submit,
+      OutboxOperation.cancel,
+    ]) {
+      test('${op.name} sends their name, so Frappe updates them', () async {
+        final items = (await payloadFor(op))['items'] as List;
+        expect(items[0]['name'], 'row-1');
+        expect(
+          (items[1] as Map).containsKey('name'),
+          isFalse,
+          reason: 'a new row has no name yet',
+        );
+        expect((items[0] as Map).containsKey('server_name'), isFalse);
+      });
+    }
+
+    test('insert never sends one: a copied row would collide', () async {
+      final items = (await payloadFor(OutboxOperation.insert))['items'] as List;
+      expect((items[0] as Map).containsKey('name'), isFalse);
+    });
+  });
+
+  group('tree doctypes (#176)', () {
+    DocTypeMeta tree(bool isTree) => DocTypeMeta(
+      name: 'Territory',
+      fields: [
+        f('territory_name', 'Data'),
+        f('lft', 'Int'),
+        f('rgt', 'Int'),
+        f('old_parent', 'Link', options: 'Territory'),
+      ],
+      metaData: {if (isTree) 'is_tree': 1},
+    );
+
+    setUp(() async {
+      for (final s in buildParentSchemaDDL(
+        tree(true),
+        tableName: 'docs__territory',
+      )) {
+        await db.execute(s);
+      }
+      await db.insert('docs__territory', {
+        'mobile_uuid': 't-1',
+        'server_name': 'North',
+        'sync_status': 'dirty',
+        'local_modified': 1,
+        'territory_name': 'North',
+        'lft': 4,
+        'rgt': 5,
+        'old_parent': 'All',
+      });
+    });
+
+    test('never send the positions the server keeps', () async {
+      final payload = await payloadFor(
+        OutboxOperation.update,
+        meta: tree(true),
+        table: 'docs__territory',
+        uuid: 't-1',
+      );
+      expect(payload['territory_name'], 'North');
+      expect(payload.keys, isNot(contains('lft')));
+      expect(payload.keys, isNot(contains('rgt')));
+      expect(payload.keys, isNot(contains('old_parent')));
+    });
+
+    test('a plain doctype may use the same field names', () async {
+      final payload = await payloadFor(
+        OutboxOperation.update,
+        meta: tree(false),
+        table: 'docs__territory',
+        uuid: 't-1',
+      );
+      expect(payload['lft'], 4);
+      expect(payload['rgt'], 5);
+      expect(payload['old_parent'], 'All');
     });
   });
 }

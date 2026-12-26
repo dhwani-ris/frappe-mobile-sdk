@@ -66,6 +66,7 @@ class PayloadAssembler {
       final key = entry.key;
       if (_systemColumns.contains(key)) continue;
       if (key.endsWith('__norm')) continue;
+      if (parentMeta.isTree && nestedSetFieldNames.contains(key)) continue;
       if (key == 'modified') {
         // Frappe's check_if_latest needs `modified` for UPDATE/SUBMIT/CANCEL.
         if (row.operation == OutboxOperation.update ||
@@ -90,7 +91,7 @@ class PayloadAssembler {
         orderBy: 'idx ASC',
       );
       final cleaned = <Map<String, Object?>>[];
-      for (final c in children) {
+      for (final (i, c) in children.indexed) {
         final out = <String, Object?>{'doctype': info.doctype};
         // Re-add the child's OWN `mobile_uuid`, mirroring what the parent seed
         // above does. `mobile_uuid` is in `_systemColumns`, so the strip loop
@@ -114,12 +115,27 @@ class PayloadAssembler {
         if (childUuid is String && childUuid.isNotEmpty) {
           out['mobile_uuid'] = childUuid;
         }
+        // Frappe deletes every child row whose `name` is not in the list it is
+        // sent, and inserts the rest as new. Without the name, each update
+        // replaces all rows and breaks anything that refers to one. An INSERT
+        // never sends it: a row copied from another document still carries that
+        // document's row name.
+        final childName = c['server_name'];
+        if (row.operation != OutboxOperation.insert &&
+            childName is String &&
+            childName.isNotEmpty) {
+          out['name'] = childName;
+        }
         for (final e in c.entries) {
           if (_systemColumns.contains(e.key)) continue;
           if (e.key.endsWith('__norm')) continue;
           if (e.key == 'parent_doctype' || e.key == 'parent_uuid') continue;
           out[e.key] = e.value;
         }
+        // Local rows count from 0. Frappe replaces an `idx` of 0 with the row's
+        // position, so the first two rows both ended up as 1 and came back in
+        // either order.
+        out['idx'] = i + 1;
         cleaned.add(out);
       }
       payload[fieldname] = cleaned;

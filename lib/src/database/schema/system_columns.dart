@@ -111,6 +111,11 @@ const systemSyncMetadataColumnNames = <String>{
   'pulled_at',
 };
 
+/// Fields of a tree doctype that the server maintains. Inserting or moving any
+/// node shifts them on other nodes without touching their `modified`, so a
+/// device's copy is stale without knowing it, and must never be sent back.
+const nestedSetFieldNames = <String>{'lft', 'rgt', 'old_parent'};
+
 /// Canonical column-definition fragment for a Link field's `__is_local`
 /// companion column. Used by parent and child schema builders and by the
 /// runtime ALTER TABLE migration so a column-name or type change is made

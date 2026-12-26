@@ -52,6 +52,9 @@ class DocTypeMeta {
   /// Uses [parseBool] for Frappe's int/bool/string boolean encodings.
   bool get isSingle => parseBool(metaData?['issingle']);
 
+  /// True for a tree (nested set) doctype (Frappe `is_tree`).
+  bool get isTree => parseBool(metaData?['is_tree']);
+
   DocTypeMeta({
     required this.name,
     this.label,
