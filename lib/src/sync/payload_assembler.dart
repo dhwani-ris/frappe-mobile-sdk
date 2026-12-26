@@ -1,8 +1,11 @@
+import 'dart:convert';
+
 import 'package:sqflite/sqflite.dart';
 
 import '../database/schema/system_columns.dart';
 import '../models/doc_type_meta.dart';
 import '../models/outbox_row.dart';
+import '../utils/unloaded_values.dart';
 import 'child_table_info.dart';
 import 'push_error.dart';
 import 'uuid_rewriter.dart';
@@ -139,6 +142,20 @@ class PayloadAssembler {
         cleaned.add(out);
       }
       payload[fieldname] = cleaned;
+    }
+
+    // The snapshot taken before the first unsent edit. Missing for a document
+    // edited by an older version: then nothing is left out.
+    final base = parent['push_base_payload'];
+    if (row.operation == OutboxOperation.update &&
+        base is String &&
+        base.isNotEmpty) {
+      final loaded = Map<String, Object?>.from(jsonDecode(base) as Map);
+      for (final fieldname in childMetasByFieldname.keys) {
+        // Absent means the base does not say, so the table must go.
+        if (!loaded.containsKey(fieldname)) loaded[fieldname] = const [null];
+      }
+      dropBlanksNotLoaded(payload, loaded: loaded, meta: parentMeta);
     }
 
     return UuidRewriter.rewrite(

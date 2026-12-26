@@ -6,6 +6,7 @@ import 'package:uuid/uuid.dart';
 import '../api/client.dart';
 import '../api/exceptions.dart';
 import '../api/utils.dart';
+import '../database/schema/system_columns.dart' show nestedSetFieldNames;
 import '../utils/translate.dart';
 import '../models/doc_field.dart';
 import '../models/doc_type_meta.dart';
@@ -25,6 +26,7 @@ import '../services/sync_controller.dart';
 import '../services/sync_service.dart';
 import '../services/workflow_service.dart';
 import '../utils/mobile_creation_stamp.dart';
+import '../utils/unloaded_values.dart';
 import '../utils/uuid_pattern.dart';
 import 'widgets/screen_helpers.dart';
 import 'widgets/location_required_barrier.dart';
@@ -1323,10 +1325,19 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
         } else {
           final existingData = Map<String, dynamic>.from(widget.document!.data);
           existingData.addAll(payload);
+          final outgoing = Map<String, dynamic>.from(existingData);
+          dropBlanksNotLoaded(
+            outgoing,
+            loaded: widget.document!.data,
+            meta: widget.meta,
+          );
+          if (widget.meta.isTree) {
+            outgoing.removeWhere((k, _) => nestedSetFieldNames.contains(k));
+          }
           await widget.api!.document.updateDocument(
             widget.meta.name,
             widget.document!.serverId!,
-            existingData,
+            outgoing,
           );
           // Submit directly for submittable doctypes when doc is still draft
           if (widget.meta.isSubmittable) {

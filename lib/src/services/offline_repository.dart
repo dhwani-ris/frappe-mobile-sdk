@@ -656,9 +656,11 @@ class OfflineRepository {
         // Don't overwrite a base captured by an earlier edit (Invariant 6).
         pushBase = preserved;
       } else {
-        pushBase = jsonEncode(
-          PayloadSerializer.serializeForBase(existing, parentMeta),
-        );
+        pushBase = jsonEncode({
+          ...PayloadSerializer.serializeForBase(existing, parentMeta),
+          for (final f in await _emptyChildTables(mobileUuid, parentMeta))
+            f: const [],
+        });
       }
     }
 
@@ -732,6 +734,33 @@ class OfflineRepository {
     });
 
     return mobileUuid;
+  }
+
+  /// The Table fields the stored document has no rows for. The push needs them
+  /// to tell a table the user emptied from one the device never had.
+  Future<List<String>> _emptyChildTables(
+    String mobileUuid,
+    DocTypeMeta parentMeta,
+  ) async {
+    final db = _database.rawDatabase;
+    final out = <String>[];
+    for (final f in parentMeta.fields) {
+      final name = f.fieldname;
+      final child = f.options;
+      if (name == null || child == null || child.isEmpty) continue;
+      if (!isChildTableFieldType(f.fieldtype)) continue;
+      final table = normalizeDoctypeTableName(child);
+      if (!await sqliteTableExists(db, table)) continue;
+      final rows = await db.query(
+        table,
+        columns: ['mobile_uuid'],
+        where: 'parent_uuid = ? AND parentfield = ?',
+        whereArgs: [mobileUuid, name],
+        limit: 1,
+      );
+      if (rows.isEmpty) out.add(name);
+    }
+    return out;
   }
 
   /// Tombstones the docs__ row and enqueues a DELETE outbox row. If a
