@@ -17,6 +17,10 @@ import 'push_error.dart';
 /// is always sent in full.
 const String kSyncOpAttachments = 'ATTACHMENTS';
 
+/// Key in `docs__<doctype>.push_base_payload` for the ids of the attachments
+/// the server has on the document. Only while [kSyncOpAttachments] applies.
+const String kSentAttachmentsKey = '__sent_attachments';
+
 /// Applies a successful Frappe push response to local state. Spec §5.2.
 ///
 /// In a single transaction:
@@ -33,13 +37,15 @@ const String kSyncOpAttachments = 'ATTACHMENTS';
 /// (`attachmentsDeferredFor`), step 3 re-queues the row as an UPDATE that
 /// carries only the attachments, and the document stays `dirty`. That happens
 /// in the same transaction, so a crash cannot leave a document marked synced
-/// with a file still on the device.
+/// with a file still on the device. When one of them could not upload
+/// (`stuckAttachment`), the row is blocked on it instead.
 class ResponseWriteback {
   /// Apply in a fresh `db.transaction(...)`. Use this when no surrounding
   /// transaction is active (tests, single-shot callers). PushEngine routes
   /// through [WriteQueue] in production, which calls [applyInTxn] directly.
   ///
-  /// Returns true when the row was re-queued to carry its attachments.
+  /// Returns true when the row was re-queued to carry its attachments in the
+  /// next pass.
   static Future<bool> apply({
     required Database db,
     required OutboxRow row,
@@ -47,6 +53,7 @@ class ResponseWriteback {
     required Map<String, String> childTablesByFieldname,
     required Map<String, dynamic> response,
     DocTypeMeta? attachmentsDeferredFor,
+    String? stuckAttachment,
   }) => db.transaction(
     (txn) => applyInTxn(
       txn: txn,
@@ -55,6 +62,7 @@ class ResponseWriteback {
       childTablesByFieldname: childTablesByFieldname,
       response: response,
       attachmentsDeferredFor: attachmentsDeferredFor,
+      stuckAttachment: stuckAttachment,
     ),
   );
 
@@ -63,8 +71,9 @@ class ResponseWriteback {
   /// deadlock).
   ///
   /// [attachmentsDeferredFor] is the document's meta when it was sent without
-  /// its attachments, otherwise null. Returns true when the row was re-queued
-  /// to carry them.
+  /// its attachments, otherwise null. [stuckAttachment] says why one of them
+  /// did not upload. Returns true when the row was re-queued to carry them in
+  /// the next pass.
   static Future<bool> applyInTxn({
     required Transaction txn,
     required OutboxRow row,
@@ -72,6 +81,7 @@ class ResponseWriteback {
     required Map<String, String> childTablesByFieldname,
     required Map<String, dynamic> response,
     DocTypeMeta? attachmentsDeferredFor,
+    String? stuckAttachment,
   }) async {
     // DELETE: server sends no body. Hard-delete the local mirror and outbox
     // row — the tombstone is no longer needed once the server confirms.
@@ -301,6 +311,12 @@ class ResponseWriteback {
               (_, v) =>
                   v is String && v.startsWith(kPendingMarkerPrefix) ? null : v,
             );
+      base[kSentAttachmentsKey] = [
+        for (final a in await PendingAttachmentDao(
+          txn,
+        ).findAllForTopParent(row.mobileUuid))
+          if (a.serverFileUrl != null) a.id,
+      ];
       await txn.update(
         parentTable,
         <String, Object?>{
@@ -314,14 +330,16 @@ class ResponseWriteback {
         'outbox',
         <String, Object?>{
           'operation': OutboxOperation.update.wireName,
-          'state': OutboxState.pending.wireName,
+          'state': stuckAttachment == null
+              ? OutboxState.pending.wireName
+              : OutboxState.blocked.wireName,
           'error_code': null,
-          'error_message': null,
+          'error_message': stuckAttachment,
         },
         where: 'id = ?',
         whereArgs: [row.id],
       );
-      return true;
+      return stuckAttachment == null;
     }
 
     // Outbox holds only owed-to-server work (Invariant 2). Delete the

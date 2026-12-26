@@ -33,7 +33,7 @@ The outbox is a SQLite table (`outbox`) that tracks every write operation owed t
 | `failed` | `failed` | The push did not go through. Retried by the next `runOnce` when the server could not be reached or was busy (`NETWORK`, `TIMEOUT`); otherwise waits for a re-save or `retryAll` |
 | `paused` | `paused` | Terminal server rejection — validation error, mandatory field missing, permission denied, or link constraint. **Never auto-retried**; requires a corrected re-save to resume |
 | `conflict` | `conflict` | Server `modified` timestamp is strictly after local `modified` — indicates concurrent edit from another client |
-| `blocked` | `blocked` | Waits for another record to sync, or for a file to upload. Retried by the next `runOnce`, unless the server refused the file |
+| `blocked` | `blocked` | Waits for another record to sync, for a file to upload, or (SUBMIT and CANCEL) for an earlier save of the same record to arrive. Retried by the next `runOnce`, unless the server refused the file |
 
 ### Paused vs Failed
 
@@ -73,7 +73,9 @@ Pull-apply detected a concurrent edit: the server's `modified` timestamp is stri
 
 ### `in_flight` → `blocked`
 
-A Link field refers to a record that has not synced yet, or a file did not upload. `markBlocked(id, reason: ...)` writes the state. `requeueRetryable()` sets the row back to `pending` at the start of the next `runOnce`, unless the document has a file the server refused (`pending_attachments.state = 'rejected'`): that needs another file.
+A Link field refers to a record that has not synced yet, or a file did not upload. `markBlocked(id, reason: ...)` writes the state. `requeueRetryable()` sets the row back to `pending` at the start of the next `runOnce`, unless the document has a file the server refused (`pending_attachments.state = 'rejected'`): that needs another file. A document that lacks some of its other files is still requeued, so those can go.
+
+A SUBMIT or CANCEL sends only the record's name. While an older INSERT or UPDATE of the same record is still in the outbox, in any state, it is `blocked`: sent alone, it would submit the server's old copy, and the server would then refuse the edit. It is checked again at every dispatch. A newer SUBMIT or CANCEL replaces a waiting one of the same kind. A waiting SUBMIT is dropped when the user deletes the record, and a waiting SUBMIT or CANCEL when the user takes the server's copy in a conflict.
 
 ### Any → `pending` (re-save collapse)
 

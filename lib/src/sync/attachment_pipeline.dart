@@ -131,8 +131,9 @@ class AttachmentPipeline {
   ///
   /// A file the server refuses does not stop the ones after it. A failed upload
   /// does, because without a connection each further file would only add its own
-  /// retries. Files that failed before are tried last, so one that never gets
-  /// through does not keep the others waiting for good.
+  /// retries. Files that failed before are tried last, the one tried longest ago
+  /// first, so one that never gets through does not keep the others waiting for
+  /// good.
   ///
   /// [only] limits the pass to these `pending_attachments` ids.
   Future<Map<int, AttachmentUploadResult>> resolveForTopParent(
@@ -144,11 +145,14 @@ class AttachmentPipeline {
         if (only == null || only.contains(p.id)) p,
     ];
     bool failedBefore(PendingAttachment p) => p.state == AttachmentState.failed;
+    int lastTried(PendingAttachment p) =>
+        p.lastAttemptAt?.millisecondsSinceEpoch ?? 0;
     final results = <int, AttachmentUploadResult>{};
     BlockedByUpstream? refused;
     for (final p in [
       ...outstanding.where((p) => !failedBefore(p)),
-      ...outstanding.where(failedBefore),
+      ...outstanding.where(failedBefore).toList()
+        ..sort((a, b) => lastTried(a).compareTo(lastTried(b))),
     ]) {
       try {
         results[p.id] = await _resolveOne(p);
@@ -366,11 +370,13 @@ class AttachmentPipeline {
   ///
   /// [dropUnresolved] leaves those fields out instead, for a document sent
   /// before its attachments (`PushEngine.sendDocumentsBeforeAttachments`). The
-  /// marker itself never reaches the wire either way.
+  /// marker itself never reaches the wire either way. [droppable] limits that to
+  /// these `pending_attachments` ids: any other one still throws.
   static Map<String, Object?> inlinePayload(
     Map<String, Object?> payload, {
     required Map<int, AttachmentUploadResult> resolved,
     bool dropUnresolved = false,
+    Set<int>? droppable,
   }) {
     final out = <String, Object?>{};
     for (final entry in payload.entries) {
@@ -379,7 +385,10 @@ class AttachmentPipeline {
         final id = int.tryParse(v.substring(kPendingMarkerPrefix.length));
         final r = id == null ? null : resolved[id];
         if (r == null) {
-          if (dropUnresolved) continue;
+          if (dropUnresolved &&
+              (id == null || droppable == null || droppable.contains(id))) {
+            continue;
+          }
           throw StateError(
             'Unresolved attachment marker "$v" for field "${entry.key}" '
             'reached the payload. The push gate should have blocked this '
@@ -394,6 +403,7 @@ class AttachmentPipeline {
               Map<String, Object?>.from(e),
               resolved: resolved,
               dropUnresolved: dropUnresolved,
+              droppable: droppable,
             );
           }
           return e;

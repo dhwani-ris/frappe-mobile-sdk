@@ -36,6 +36,7 @@ void main() {
   late Directory tmp;
   late _Server server;
   late bool photoMandatory;
+  String? photoRule;
 
   DocTypeMeta visitMeta() => DocTypeMeta(
     name: 'Visit',
@@ -48,6 +49,7 @@ void main() {
         fieldtype: 'Attach Image',
         label: 'Photo',
         reqd: photoMandatory,
+        mandatoryDependsOn: photoRule,
       ),
       DocField(fieldname: 'back', fieldtype: 'Attach Image', label: 'Back'),
       DocField(
@@ -109,6 +111,7 @@ void main() {
     MediaStore.overrideRootForTest(tmp.path);
     server = _Server();
     photoMandatory = false;
+    photoRule = null;
     await provision();
   });
 
@@ -492,6 +495,157 @@ void main() {
       expect((await outbox()).single['state'], 'blocked');
     });
 
+    // What the user or the phone can do between the upload and the save that
+    // puts the files on the document. In each case the row no longer says that
+    // the last save failed.
+    for (final (what, act) in <(String, Future<void> Function())>[
+      (
+        'the user tapped Retry after the save was dropped',
+        () async {
+          server.putDrops = 2;
+          await engine().runOnce();
+          final row = (await outbox()).single;
+          await OutboxDao(db).resetToPending(row['id']! as int);
+        },
+      ),
+      (
+        'the user tapped Retry after the server broke down',
+        () async {
+          server.putBreaks = true;
+          await engine().runOnce();
+          final row = (await outbox()).single;
+          expect(row['state'], 'failed');
+          await OutboxDao(db).resetToPending(row['id']! as int);
+        },
+      ),
+      (
+        'the app was closed after the upload',
+        () async {
+          server.putDrops = 2;
+          await engine().runOnce();
+          await db.update('outbox', {
+            'state': 'in_flight',
+            'error_code': null,
+            'error_message': null,
+          });
+        },
+      ),
+    ]) {
+      test('the uploaded ones still reach the document when $what', () async {
+        server.refuses.add('front.jpg');
+        await saveThree();
+        await act();
+        expect(server.docs['V-1']!.containsKey('photo'), isFalse);
+
+        await engine().runOnce();
+        expect(server.docs['V-1']!['photo'], '/files/photo.jpg');
+        expect(server.docs['V-1']!['back'], '/files/back.jpg');
+        expect(
+          server.log.where((l) => l.startsWith('upload')),
+          ['upload front.jpg', 'upload photo.jpg', 'upload back.jpg'],
+          reason: 'each file is uploaded once',
+        );
+        final row = (await outbox()).single;
+        expect(row['state'], 'blocked');
+        expect(row['error_message'], contains('front.jpg'));
+
+        // Known now: nothing more goes until the user acts.
+        server.log.clear();
+        await engine().runOnce();
+        expect(server.log, isEmpty);
+      });
+    }
+
+    test(
+      'a save whose reply was lost puts them on the document once',
+      () async {
+        server.refuses.add('front.jpg');
+        server.putRepliesLost = 1;
+        await saveThree();
+        await engine().runOnce();
+        await engine().runOnce();
+
+        expect(server.docs['V-1']!['photo'], '/files/photo.jpg');
+        expect(server.docs['V-1']!['back'], '/files/back.jpg');
+        expect(server.docs, hasLength(1));
+        expect(server.log.where((l) => l.startsWith('upload')), hasLength(3));
+        expect((await outbox()).single['state'], 'blocked');
+        server.log.clear();
+        await engine().runOnce();
+        expect(server.log, isEmpty);
+      },
+    );
+
+    test('two that failed before take turns, so one that never uploads does '
+        'not keep the other waiting for good', () async {
+      server.stuck.addAll(['front.jpg', 'photo.jpg']);
+      await saveThree();
+      await engine().runOnce();
+      await engine().runOnce();
+      // Only the first one is really stuck.
+      server.stuck.remove('photo.jpg');
+      await engine().runOnce();
+      await engine().runOnce();
+      await engine().runOnce();
+      expect(server.docs['V-1']!['photo'], '/files/photo.jpg');
+      expect(server.docs['V-1']!['back'], '/files/back.jpg');
+      expect((await outbox()).single['error_message'], contains('front.jpg'));
+    });
+
+    test('a mandatory one that is replaced while it uploads is not left off '
+        'the document', () async {
+      photoMandatory = true;
+      await provision();
+      await saveThree();
+      server.onUpload = () async {
+        server.onUpload = null;
+        final row = await local('v1');
+        await save('v1', {
+          'title': 'A',
+          'front': row['front'],
+          'photo': file('better.jpg'),
+          'back': row['back'],
+        });
+      };
+      await engine().runOnce();
+      await engine().runOnce();
+      for (final payload in server.sent) {
+        expect(payload['photo'], isNot(null), reason: '$payload');
+      }
+      expect(server.docs['V-1']!['photo'], '/files/better.jpg');
+    });
+
+    test('a child row removed with its refused attachment no longer holds the '
+        'document', () async {
+      server.refuses.add('x.pdf');
+      await save('v1', {
+        'title': 'A',
+        'papers': [
+          {'label': 'x', 'scan': file('x.pdf')},
+          {'label': 'y', 'scan': file('y.pdf')},
+        ],
+      });
+      await engine().runOnce();
+      final y = (await db.query(
+        'docs__visit_paper',
+        where: "label = 'y'",
+      )).single;
+      await save('v1', {
+        'title': 'A',
+        'papers': [
+          {
+            'label': 'y',
+            'scan': y['scan'],
+            'mobile_uuid': y['mobile_uuid'],
+            'name': y['server_name'],
+          },
+        ],
+      });
+      await engine().runOnce();
+      expect(await outbox(), isEmpty);
+      expect((await local('v1'))['sync_status'], 'synced');
+    });
+
     test('the uploaded ones reach a document that was edited on the '
         'server', () async {
       server.uploadFails = true;
@@ -600,6 +754,14 @@ void main() {
       expect(server.log, ['upload a.jpg', 'POST A']);
     });
 
+    test('a rule can make the attachment mandatory', () async {
+      photoRule = "eval:doc.title == 'A'";
+      await provision();
+      await save('v1', {'title': 'A', 'photo': file('a.jpg')});
+      await engine().runOnce();
+      expect(server.log, ['upload a.jpg', 'POST A']);
+    });
+
     test('the document is about to be submitted', () async {
       await save('v1', {'title': 'A', 'photo': file('a.jpg'), 'docstatus': 1});
       await engine().runOnce();
@@ -624,12 +786,19 @@ class _Server {
   int uploadDrops = 0;
   int putDrops = 0;
 
+  /// The next saves are stored, but their reply is lost.
+  int putRepliesLost = 0;
+
+  /// Answers the next save with an internal error instead of storing it.
+  bool putBreaks = false;
+
   /// Names of the files the server will not take.
   final refuses = <String>{};
 
   /// Names of the files whose upload never gets through.
   final stuck = <String>{};
   Future<void> Function()? onSend;
+  Future<void> Function()? onUpload;
   int _names = 0;
   int _clock = 0;
 
@@ -660,11 +829,16 @@ class _Server {
     final doc = docs[name]!;
     if (method == 'PUT') {
       if (putDrops-- > 0) throw NetworkError(message: 'connection dropped');
+      if (putBreaks) {
+        putBreaks = false;
+        throw ServerRejection(status: 500, rawBody: '{}');
+      }
       sent.add(payload);
       if (payload['modified'] != doc['modified']) {
         throw TimestampMismatchError();
       }
       doc.addAll({...payload, 'modified': _now()});
+      if (putRepliesLost-- > 0) throw TimeoutError(message: 'no reply');
     } else {
       doc.addAll({'docstatus': 1, 'modified': _now()});
     }
@@ -679,6 +853,7 @@ class _Server {
     bool isPrivate = true,
   }) async {
     log.add('upload $fileName');
+    await onUpload?.call();
     if (refuses.contains(fileName)) {
       throw ValidationException('File size exceeded', {
         'exc_type': 'MaxFileSizeReachedError',

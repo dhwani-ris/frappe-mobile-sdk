@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FrappeSDK.unsyncedWork()`: documents per doctype and attachments that exist only on the device, including attachments that failed or were refused.
 - `showLogoutGuardDialog` and `showForceLogoutConfirm` take an optional `attachmentCount`. `showForceLogoutConfirm` accepts `perDoctypeCounts: null` when the counts could not be read.
 - **`FrappeSDK(sendDocumentsBeforeAttachments: true)`** sends each document without waiting for its attachments, so a slow or stuck file no longer holds back the record. Every queued document goes first, then the attachments. The document stays unsynced on the device until all of its attachments are on the server. Off by default. See "Sending documents first" in `doc/OFFLINE_FIRST.md` for when attachments still go first.
+  - One file that the server refuses, or that never uploads, does not keep the document's other files off it. The row stays `blocked` and names the stuck file.
+  - Files in mandatory fields go with the document, and the others follow. A field with a `mandatory_depends_on` rule counts as mandatory.
 
 ### Changed
 
@@ -49,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Editing a child row emptied the values that the row's form does not show.** They are kept, as Desk does. ([#166])
 - **A read-only child row could not be scrolled, and its attachments could not be opened.** ([#192])
 - **Deleting a record that the server no longer has stayed in the queue for ever.** It now counts as done. ([#184])
+- **A record edited and submitted offline could be submitted without the edit.** When the edit was refused or got no answer, the submit still went, the server submitted its old copy, and the edit could never be saved. A submit or cancel now waits until the save before it has arrived. A submit that waits is dropped when the user deletes the record or takes the server's copy.
+- **A record submitted offline whose create the server refused could not be corrected in `FormScreen`.** It was read-only. It can be edited again until the server has it. A record that the server already has stays read-only, because the device cannot tell whether it was submitted there.
+- **A file the server refused stopped the files after it from uploading.** They now upload, and files that failed before are tried last.
+- **A removed child row whose file was still queued held the document back for ever**, although no row used the file. The file now leaves the queue with its row.
 
 ## [2.0.0-beta.5] - 2026-10-24
 

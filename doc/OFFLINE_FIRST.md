@@ -318,7 +318,7 @@ The document keeps `sync_status = 'dirty'` until step 3 succeeds. If a file cann
 
 Attachments still go first when sending them later could not work:
 
-- the attachment is in a mandatory field, on the document or on a child row. The document's other attachments still follow it;
+- the attachment is in a mandatory field, on the document or on a child row. A field with a `mandatory_depends_on` rule counts as mandatory, whether or not the rule applies to this document, because the server does not check that rule. The document's other attachments still follow it;
 - the document has a submit or cancel queued, or your `payloadTransformer` sets `docstatus` to 1.
 
 Before you turn it on, check that your server accepts it:
@@ -327,6 +327,7 @@ Before you turn it on, check that your server accepts it:
 - People using the server see the document without its files until they arrive.
 - A server rule that needs the file, such as "a completed visit needs a photo" in `validate`, refuses the document, because the file has not arrived yet. Enforce it on the form, or at approval, instead.
 - If someone edits the document on the server while a file waits, their edits are kept, with one exception. A child table that holds a waiting attachment is sent in full, so it replaces their changes to that table. With a `payloadTransformer`, the whole document is sent again, so this applies to every child table.
+- When the user replaces the file of a child row that is already on the server, that row is empty on the server until the new file arrives. If the server refuses the new file, the row stays empty there until the user picks another one.
 
 ### Server-side relink
 

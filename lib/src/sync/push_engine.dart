@@ -143,7 +143,9 @@ class PushEngine {
   /// The attachments still go FIRST, as when this is false, where sending them
   /// later could not work:
   /// - the attachment is in a mandatory field, so the server would refuse the
-  ///   document without it. The document's other attachments still follow it;
+  ///   document without it. A field with a `mandatory_depends_on` rule counts
+  ///   as mandatory, whether or not the rule applies to this document. The
+  ///   document's other attachments still follow it;
   /// - the document is about to be submitted or cancelled, after which its
   ///   fields can no longer be updated.
   final bool sendDocumentsBeforeAttachments;
@@ -460,20 +462,15 @@ class PushEngine {
           await _adoptEarlierCreate(row)) {
         return;
       }
-      final sent = await _dispatchOnce(row, isRetry: mergeAttempted);
+      final sent = await _dispatchOnce(row);
       final requeued = await _writeBack(
         row,
         sent.response,
         attachmentsDeferred: sent.attachmentsDeferred,
+        stuckAttachment: sent.stuckAttachment?.message,
       );
-      final stuck = sent.stuckAttachment;
-      if (stuck != null) {
-        // The others are on the document now; this one did not upload.
-        await outboxDao.markBlocked(row.id, reason: stuck.message);
-      } else if (requeued) {
-        // The attachments go in the next pass, after every queued document.
-        _rerunRequested = true;
-      }
+      // The attachments go in the next pass, after every queued document.
+      if (requeued) _rerunRequested = true;
     } on TimestampMismatchError catch (e) {
       // `mergeAttempted` breaks the merge-retry recursion: the slim
       // outbox no longer carries `retry_count`, so a counter-based guard
@@ -668,8 +665,6 @@ class PushEngine {
   /// outstanding attachments ([sendDocumentsBeforeAttachments]).
   /// `stuckAttachment` is set when an attachments-only push sent the files that
   /// had uploaded and this one had not.
-  ///
-  /// [isRetry]: the same dispatch was already tried in this pass.
   Future<
     ({
       Map<String, dynamic> response,
@@ -677,7 +672,7 @@ class PushEngine {
       BlockedByUpstream? stuckAttachment,
     })
   >
-  _dispatchOnce(OutboxRow row, {bool isRetry = false}) async {
+  _dispatchOnce(OutboxRow row) async {
     final meta = await metaResolver(row.doctype);
     // L1/L2/L3 selection — caches per-session per-doctype + emits
     // init warning on first L3 doctype lacking mobile_uuid.
@@ -699,11 +694,11 @@ class PushEngine {
     final childMetas = await _childMetasFor(meta);
     final parentTable = await metaDao.tableNameFor(row.doctype);
 
-    final mandatory = sendDocumentsBeforeAttachments
-        ? await _mandatoryIfOthersCanWait(row, meta, childMetas, parentTable)
+    final split = sendDocumentsBeforeAttachments
+        ? await _splitAttachments(row, meta, childMetas, parentTable)
         : null;
-    if (mandatory != null) {
-      await attachments.resolveForTopParent(row.mobileUuid, only: mandatory);
+    if (split != null) {
+      await attachments.resolveForTopParent(row.mobileUuid, only: split.first);
       final serverName = await _beginAttempt(row, parentTable);
       final payload = await _buildPayload(
         row,
@@ -712,6 +707,9 @@ class PushEngine {
         childMetas: childMetas,
         uploaded: await attachments.resolutionMapFor(row.mobileUuid),
         dropUnresolved: true,
+        // The user may have replaced a mandatory one while it uploaded. That
+        // save has its own row; this one must not go without the attachment.
+        droppable: split.later,
       );
       // A transformer can submit on push. A submitted document cannot take its
       // attachments later, so fall through and send them first.
@@ -733,23 +731,16 @@ class PushEngine {
     final attachmentsOnly =
         row.operation == OutboxOperation.update &&
         await _syncOpOf(row, parentTable) == kSyncOpAttachments;
-    final uploadedBefore = await attachments.resolutionMapFor(row.mobileUuid);
     BlockedByUpstream? stuck;
     try {
       await attachments.resolveForTopParent(row.mobileUuid);
     } on BlockedByUpstream catch (e) {
+      if (!attachmentsOnly) rethrow;
       final uploaded = await attachments.resolutionMapFor(row.mobileUuid);
-      // Only what the server was not given yet, or every sync would save the
+      // Only when the server lacks one of them, or every sync would save the
       // document there again for as long as one file is stuck.
-      final lastSendFailed =
-          isRetry ||
-          row.errorCode == ErrorCode.NETWORK ||
-          row.errorCode == ErrorCode.TIMEOUT;
-      if (!attachmentsOnly ||
-          uploaded.isEmpty ||
-          (uploaded.length == uploadedBefore.length && !lastSendFailed)) {
-        rethrow;
-      }
+      final sent = await _sentAttachmentIds(row, parentTable);
+      if (uploaded.keys.every(sent.contains)) rethrow;
       stuck = e;
     }
     final serverName = await _beginAttempt(row, parentTable);
@@ -790,10 +781,26 @@ class PushEngine {
     return rows.isEmpty ? null : rows.first['sync_op'] as String?;
   }
 
-  /// Null when [row]'s document has no attachment that can follow it later.
-  /// Otherwise the ids of those that have to upload first, often none.
+  /// Ids of the attachments the server already has on [row]'s document. A set
+  /// the server stored but whose reply was lost is not in it, and goes again.
+  Future<Set<int>> _sentAttachmentIds(OutboxRow row, String parentTable) async {
+    final rows = await db.query(
+      parentTable,
+      columns: ['push_base_payload'],
+      where: 'mobile_uuid = ?',
+      whereArgs: [row.mobileUuid],
+      limit: 1,
+    );
+    final base = rows.isEmpty ? null : rows.first['push_base_payload'];
+    if (base is! String || base.isEmpty) return const {};
+    final ids = (jsonDecode(base) as Map)[kSentAttachmentsKey];
+    return ids is List ? ids.whereType<int>().toSet() : const {};
+  }
+
+  /// Which attachments of [row]'s document upload `first`, often none, and
+  /// which can follow it `later`. Null when none can.
   /// See [sendDocumentsBeforeAttachments] for the rules.
-  Future<Set<int>?> _mandatoryIfOthersCanWait(
+  Future<({Set<int> first, Set<int> later})?> _splitAttachments(
     OutboxRow row,
     DocTypeMeta meta,
     Map<String, ChildInfo> childMetas,
@@ -810,7 +817,8 @@ class PushEngine {
     // Already sent; this row is here for the attachments.
     if (await _syncOpOf(row, parentTable) == kSyncOpAttachments) return null;
 
-    final mandatory = <int>{};
+    final first = <int>{};
+    final later = <int>{};
     for (final a in outstanding) {
       final owner = a.parentUuid == row.mobileUuid
           ? meta
@@ -822,9 +830,15 @@ class PushEngine {
           .where((f) => f.fieldname == a.parentFieldname)
           .firstOrNull;
       // An unknown field could be mandatory, so it is treated as if it were.
-      if (field == null || field.reqd) mandatory.add(a.id);
+      // So is one that a rule makes mandatory: the server does not check that
+      // rule and would store the document without the attachment.
+      final waits =
+          field == null ||
+          field.reqd ||
+          (field.mandatoryDependsOn?.trim().isNotEmpty ?? false);
+      (waits ? first : later).add(a.id);
     }
-    if (mandatory.length == outstanding.length) return null;
+    if (later.isEmpty) return null;
 
     final queued = await outboxDao.findByMobileUuid(
       doctype: row.doctype,
@@ -836,7 +850,7 @@ class PushEngine {
           (r.operation == OutboxOperation.submit ||
               r.operation == OutboxOperation.cancel),
     );
-    return docstatusChangeQueued ? null : mandatory;
+    return docstatusChangeQueued ? null : (first: first, later: later);
   }
 
   /// Reduces [payload] to what an attachments-only push has to say.
@@ -875,6 +889,7 @@ class PushEngine {
     required Map<String, ChildInfo> childMetas,
     required Map<int, AttachmentUploadResult> uploaded,
     bool dropUnresolved = false,
+    Set<int>? droppable,
   }) async {
     var payload = await PayloadAssembler.assemble(
       db: db,
@@ -888,6 +903,7 @@ class PushEngine {
       payload,
       resolved: uploaded,
       dropUnresolved: dropUnresolved,
+      droppable: droppable,
     );
 
     final transformer = payloadTransformer;
@@ -1043,11 +1059,13 @@ class PushEngine {
     throw err;
   }
 
-  /// Returns true when the row was re-queued to carry its attachments.
+  /// Returns true when the row was re-queued to carry its attachments in the
+  /// next pass.
   Future<bool> _writeBack(
     OutboxRow row,
     Map<String, dynamic> response, {
     required bool attachmentsDeferred,
+    String? stuckAttachment,
   }) async {
     final meta = await metaResolver(row.doctype);
     final childMetas = await _childMetasFor(meta);
@@ -1071,6 +1089,7 @@ class PushEngine {
           childTablesByFieldname: childTablesByFieldname,
           response: response,
           attachmentsDeferredFor: attachmentsDeferred ? meta : null,
+          stuckAttachment: stuckAttachment,
         ),
       );
     }
@@ -1081,6 +1100,7 @@ class PushEngine {
       childTablesByFieldname: childTablesByFieldname,
       response: response,
       attachmentsDeferredFor: attachmentsDeferred ? meta : null,
+      stuckAttachment: stuckAttachment,
     );
   }
 
