@@ -239,11 +239,24 @@ DocumentListFilterChip(
 ### Dialogs
 
 ```dart
-// Before logout: warns about unsynced data
-final action = await showLogoutGuardDialog(context, pendingCount: 3);
+// Before logout: checks for unsynced documents and attachments, offers to sync,
+// and asks the user to type LOGOUT before discarding any. `sdk.logout()` itself
+// wipes the device without asking, so always call this first.
+if (await confirmLogout(context, sdk)) {
+  await sdk.logout();
+}
 
-// Force logout (skips guard)
-final confirmed = await showForceLogoutConfirm(context);
+// Building your own screen? This is what a logout would destroy. It throws when
+// the local database cannot be read; do not treat that as "nothing to lose".
+final work = await sdk.unsyncedWork();
+print('${work.documentCount} documents, ${work.attachments} attachments');
+
+// The two dialogs `confirmLogout` is made of
+final action = await showLogoutGuardDialog(context, unsyncedCount: 3);
+final confirmed = await showForceLogoutConfirm(
+  context,
+  perDoctypeCounts: {'Task': 3},
+);
 
 // Delete with linked-document cascade confirmation
 final action = await showDeleteCascadePrompt(context, plan: deleteCascadePlan);

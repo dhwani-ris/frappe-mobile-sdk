@@ -228,6 +228,8 @@ export 'src/ui/screens/sync_progress_screen.dart' show SyncProgressScreen;
 export 'src/ui/dialogs/logout_guard_dialog.dart'
     show showLogoutGuardDialog, LogoutGuardAction;
 export 'src/ui/dialogs/force_logout_confirm.dart' show showForceLogoutConfirm;
+export 'src/ui/dialogs/confirm_logout.dart' show confirmLogout;
+export 'src/models/unsynced_work.dart' show UnsyncedWork;
 
 // Utils (debug tracer + user-friendly errors)
 export 'src/api/utils.dart' show extractErrorMessage, toUserFriendlyMessage;

@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **`FormScreen.roundNumbersOnSave`, `DocumentListScreen.sessionUser` and `DocumentListScreen.roundNumbersOnSave`, and a `roundNumbersOnSave` argument on `FrappeFormRenderer.renderForm` / `navigateToForm`.** All default to off / null, so nothing changes unless a host passes them.
+- `confirmLogout(context, sdk)`: the same guarded question for apps with their own logout button. `FrappeSDK.logout()` still wipes without asking, so call this first.
+- `FrappeSDK.unsyncedWork()`: documents per doctype and attachments that exist only on the device, including attachments that failed or were refused.
+- `showLogoutGuardDialog` and `showForceLogoutConfirm` take an optional `attachmentCount`. `showForceLogoutConfirm` accepts `perDoctypeCounts: null` when the counts could not be read.
 
 ### Changed
 
@@ -21,12 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Name, Phone and URL refuse a value of spaces only, as Frappe does. An Email list with no address passes.
 - **Saving while a photo is still uploading:** `FormScreen`'s Save and a child-table row's Save show a spinner and are off while the form waits. The wait now ends after 6 minutes even if the work has not, and the form saves as the fields stand. The SDK's own upload gives up after 5 minutes and the photo is then kept as a local file queued at save, so the bound only cuts work with no limit of its own, such as a host `uploadFile` without a timeout. A later Save waits again.
 - **The `image` constraint is `^4.10.1`**, the version the photo shrink was tested with (was `^4.2.0`). The package reads the EXIF and encodes the JPEG; the decode and resize run in Flutter's engine (`dart:ui`).
+- **`OfflineRepository.getDirtyDocuments()`, `SyncService.getSyncStats()` and `UnifiedResolver.count()` now throw when the local database cannot be read.** They used to return an empty list or 0. A table that does not exist yet still counts as 0, and a doctype without one is still skipped. If your app calls these outside a `try`, handle the error.
 
 ### Fixed
 
 - **`__user`, `user` and `user_fullname` defaults resolved to null in the SDK's own screens.** `DocumentListScreen`, `FrappeFormRenderer` and `MobileHomeScreen` opened forms without the signed-in user. `FrappeFormRenderer` and `MobileHomeScreen` now pass `FrappeSDK.sessionUser`; a host building `DocumentListScreen` itself passes `sessionUser:`. A child-table row form now gets the parent form's `sessionUser` and `roundNumbersOnSave`, so a new row's own defaults resolve too.
 - **A shrunk photo's copy was left on the device.** The shrink writes it to a `downscaled_` folder next to the picked file. The image field now removes that folder as soon as the photo is in the attachment store (uploaded, kept for the queue, refused or failed); the field's value and the uploaded file are the attachment-store copy, so neither is touched. A host that calls `downscalePickedImage` directly owns the folder.
 - The doc comments of `readCappedMediaBody` and `FormScreenStyle` are back on their own declarations; one had been left above `mediaFetchRequest`. No code change.
+- **`MobileHomeScreen` no longer discards unsynced work after one "Are you sure?".** Its Logout wiped every table and every staged attachment without checking for unsynced records. It now counts them first, offers "Sync now", and asks the user to type LOGOUT before discarding any. With nothing unsynced, the question is the same as before.
+- **A failed local read no longer shows "All documents synced".** `OfflineRepository.getDirtyDocuments()` returned an empty list when the database could not be read, and `SyncStatusScreen` showed a green tick for it. The screen now says that the records could not be read and offers "Try again". On `MobileHomeScreen`, a doctype that could not be counted shows an error in place of "all synced" or "No records yet".
 
 ## [2.0.0-beta.5] - 2026-10-24
 
