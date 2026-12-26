@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`FrappeSDK(sendDocumentsBeforeAttachments: true)`** sends each document without waiting for its attachments, so a slow or stuck file no longer holds back the record. Every queued document goes first, then the attachments. The document stays unsynced on the device until all of its attachments are on the server. Off by default. See "Sending documents first" in `doc/OFFLINE_FIRST.md` for when attachments still go first.
+
+### Fixed
+
+- **A document deleted while one of its attachments was still queued is now deleted on the server.** The delete failed every time with "Unresolved attachment marker", so the document stayed on the server.
+
 ### Changed
 
 - **Online-first Link pickers search the server, so every record of a large target is reachable.**
