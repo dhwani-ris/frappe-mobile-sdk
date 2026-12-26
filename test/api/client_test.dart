@@ -5,6 +5,8 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:frappe_mobile_sdk/src/api/client.dart';
 import 'package:frappe_mobile_sdk/src/api/auth.dart';
+import 'package:frappe_mobile_sdk/src/api/exceptions.dart';
+import 'package:frappe_mobile_sdk/src/api/rest_helper.dart';
 
 void main() {
   group('FrappeClient construction', () {
@@ -68,6 +70,43 @@ void main() {
       expect(capturedUri!.path, '/api/method/frappe.client.get_value');
       expect(jsonDecode(capturedBody!), {'doctype': 'X', 'name': 'a'});
     });
+
+    test('timeout ends a call that takes longer', () async {
+      final c = FrappeClient(
+        'http://x',
+        httpClient: MockClient((_) async {
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+          return http.Response(jsonEncode({'message': 'late'}), 200);
+        }),
+      );
+      await expectLater(
+        c.call('x.slow', timeout: const Duration(milliseconds: 20)),
+        throwsA(isA<NetworkException>()),
+      );
+      expect(await c.call('x.slow'), {'message': 'late'});
+    });
+
+    for (final method in ['POST', 'GET']) {
+      test('timeout can be longer than the default ($method)', () async {
+        final rest = RestHelper(
+          'http://x',
+          requestTimeout: const Duration(milliseconds: 20),
+          client: MockClient((_) async {
+            await Future<void>.delayed(const Duration(milliseconds: 200));
+            return http.Response(jsonEncode({'message': 'late'}), 200);
+          }),
+        );
+        const timeout = Duration(seconds: 5);
+        expect(
+          await rest.call('x.slow', httpMethod: method, timeout: timeout),
+          {'message': 'late'},
+        );
+        expect(
+          await rest.callPublic('x.slow', httpMethod: method, timeout: timeout),
+          {'message': 'late'},
+        );
+      });
+    }
 
     test('GET puts args into query params', () async {
       Uri? capturedUri;

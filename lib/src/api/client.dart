@@ -63,11 +63,18 @@ class FrappeClient {
     return QueryBuilder(this.doctype, doctype);
   }
 
+  /// Calls a Frappe API method. See [RestHelper.call] for [timeout].
   Future<dynamic> call(
     String method, {
     Map<String, dynamic>? args,
     String httpMethod = 'POST',
+    Duration? timeout,
   }) {
-    return _restHelper.call(method, args: args, httpMethod: httpMethod);
+    return _restHelper.call(
+      method,
+      args: args,
+      httpMethod: httpMethod,
+      timeout: timeout,
+    );
   }
 }
