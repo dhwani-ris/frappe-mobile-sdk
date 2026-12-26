@@ -10,6 +10,7 @@ import 'package:frappe_mobile_sdk/src/concurrency/concurrency_pool.dart';
 import 'package:frappe_mobile_sdk/src/concurrency/write_queue.dart';
 import 'package:frappe_mobile_sdk/src/database/schema/system_tables.dart';
 import 'package:frappe_mobile_sdk/src/database/schema/parent_schema.dart';
+import 'package:frappe_mobile_sdk/src/database/schema/child_schema.dart';
 import 'package:frappe_mobile_sdk/src/database/daos/outbox_dao.dart';
 import 'package:frappe_mobile_sdk/src/database/daos/doctype_meta_dao.dart';
 import 'package:frappe_mobile_sdk/src/models/doc_type_meta.dart';
@@ -1563,4 +1564,88 @@ void main() {
       );
     },
   );
+
+  test('reconciles a child table before applying its rows', () async {
+    final parent = DocTypeMeta(
+      name: 'Customer',
+      fields: [
+        f('customer_name', 'Data'),
+        f('contacts', 'Table', options: 'Customer Contact'),
+      ],
+    );
+    final child = DocTypeMeta(
+      name: 'Customer Contact',
+      isTable: true,
+      fields: [f('phone', 'Data'), f('added_later', 'Data')],
+    );
+    // Created before `added_later` existed.
+    for (final s in buildChildSchemaDDL(
+      DocTypeMeta(
+        name: 'Customer Contact',
+        isTable: true,
+        fields: [f('phone', 'Data')],
+      ),
+      tableName: 'docs__customer_contact',
+    )) {
+      await db.execute(s);
+    }
+    var calls = 0;
+    final engine = PullEngine(
+      db: db,
+      metaDao: metaDao,
+      outboxDao: OutboxDao(db),
+      fetcher: PullPageFetcher(
+        listHttp: rowsFake(
+          (_, _) async => calls++ > 0
+              ? const []
+              : [
+                  {
+                    'name': 'C-1',
+                    'modified': '2026-01-01 00:00:00',
+                    'contacts': [
+                      {'name': 'r1', 'phone': '1', 'added_later': 'x'},
+                    ],
+                  },
+                ],
+        ),
+      ),
+      metaResolver: (d) async => d == 'Customer' ? parent : child,
+      notifier: SyncStateNotifier(),
+      pageSize: 500,
+      pool: ConcurrencyPool(maxConcurrent: 1),
+      schemaReconciler: (doctype, table, meta) async {
+        if (!meta.isTable) return;
+        expect(
+          (doctype, table),
+          ('Customer Contact', 'docs__customer_contact'),
+        );
+        await db.execute('ALTER TABLE $table ADD COLUMN added_later TEXT');
+      },
+    );
+
+    await engine.run(
+      const ClosureResult(
+        doctypes: ['Customer', 'Customer Contact'],
+        graph: {
+          'Customer': DepGraph(
+            doctype: 'Customer',
+            tier: 0,
+            outgoing: [
+              DepEdge(
+                targetDoctype: 'Customer Contact',
+                field: 'contacts',
+                kind: DepEdgeKind.child,
+              ),
+            ],
+            incoming: [],
+          ),
+        },
+        childDoctypes: {'Customer Contact'},
+        warnings: [],
+      ),
+    );
+
+    final rows = await db.query('docs__customer_contact');
+    expect(rows.single['added_later'], 'x');
+  });
 }

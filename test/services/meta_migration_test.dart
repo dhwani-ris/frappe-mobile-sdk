@@ -66,6 +66,21 @@ void main() {
     expect(cols.any((r) => r['name'] == 'age'), isTrue);
   });
 
+  test('a field named like an SQL keyword is added', () async {
+    const diff = MetaDiff(
+      doctype: 'Cust',
+      addedFields: [AddedField(name: 'order', sqlType: 'INTEGER')],
+      removedFields: [],
+      typeChanged: [],
+      addedIsLocalFor: [],
+      addedNormFor: [],
+      indexesToDrop: [],
+    );
+    await MetaMigration.apply(db, diff, tableName: 'docs__cust');
+    final cols = await db.rawQuery('PRAGMA table_info(docs__cust)');
+    expect(cols.any((r) => r['name'] == 'order'), isTrue);
+  });
+
   test(
     'addedFields applied twice is idempotent (resumed migration safety)',
     () async {

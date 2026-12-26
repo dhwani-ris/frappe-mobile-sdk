@@ -229,6 +229,17 @@ class DoctypeMetaDao {
     );
   }
 
+  /// Child doctypes whose meta is stored but was never marked with
+  /// [markChildTable], i.e. never refreshed together with a parent.
+  Future<Set<String>> findUnmarkedChildTables() async {
+    final rows = await _database.query(
+      'doctype_meta',
+      columns: ['doctype'],
+      where: "is_child_table = 0 AND metaJson LIKE '%\"istable\":1%'",
+    );
+    return {for (final r in rows) r['doctype'] as String};
+  }
+
   /// Demotes [doctype] out of the mobile-form set (`isMobileForm` -> 0) after
   /// the server *terminally* refuses it — a data-pull 403 (this user's role
   /// cannot read it) or a meta 5xx (e.g. a doctype missing its server-side

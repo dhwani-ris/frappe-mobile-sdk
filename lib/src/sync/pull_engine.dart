@@ -8,6 +8,7 @@ import '../utils/sdk_log.dart';
 import '../concurrency/write_queue.dart';
 import '../database/daos/doctype_meta_dao.dart';
 import '../database/daos/outbox_dao.dart';
+import '../database/table_name.dart';
 import '../models/closure_result.dart';
 import '../models/dep_graph.dart';
 import '../models/doc_type_meta.dart';
@@ -27,7 +28,8 @@ typedef MetaResolver = MetaResolverFn;
 /// meta after the table was originally created.
 ///
 /// In production this is wired to
-/// `OfflineRepository.reconcileParentTableForMeta`. Optional — when
+/// `OfflineRepository.reconcileParentTableForMeta`, and is also called for
+/// each child doctype (`meta.isTable`) the page writes to. Optional — when
 /// null, no reconcile happens and writes assume schema parity (fine for
 /// tests).
 typedef SchemaReconcilerFn =
@@ -271,6 +273,22 @@ class PullEngine {
             'child meta (parent $doctype): $e',
           );
           continue;
+        }
+        // Same reconcile as for the parent above: a page that names a column
+        // the child table lacks fails as a whole.
+        if (reconciler != null && childMeta.isTable) {
+          try {
+            await reconciler(
+              edge.targetDoctype,
+              normalizeDoctypeTableName(edge.targetDoctype),
+              childMeta,
+            );
+          } catch (e, st) {
+            sdkLog(
+              'PullEngine._runDoctype($doctype): schemaReconciler failed for '
+              'child ${edge.targetDoctype} — $e\n$st',
+            );
+          }
         }
         childInfo[edge.field] = PullApplyChildInfo(
           edge.targetDoctype,

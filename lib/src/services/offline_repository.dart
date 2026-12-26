@@ -111,14 +111,14 @@ class OfflineRepository {
   ///     table schema (the save path already self-heals via
   ///     [reconcileParentTableForMeta], but the pull path relies on this).
   ///
-  /// NOTE: `_childMetasByParent` is keyed by the PARENT doctype, so refreshing
-  /// a CHILD doctype alone does not evict the parent's cached child-meta set —
-  /// it stays until the parent is refreshed. This only affects the pull path's
-  /// [_resolveChildMetas] cache; the save path rebuilds child metas via
-  /// [_loadMeta] (evicted above), so saves are unaffected.
+  /// A refreshed CHILD doctype also evicts every parent that holds it, because
+  /// `_childMetasByParent` keeps the child's meta under the parent's name.
   void invalidateMetaCacheFor(String doctype) {
     _metaCache.remove(doctype);
-    _childMetasByParent.remove(doctype);
+    _childMetasByParent.removeWhere(
+      (parent, byField) =>
+          parent == doctype || byField.values.any((c) => c.doctype == doctype),
+    );
     _ensuredTables.remove(normalizeDoctypeTableName(doctype));
   }
 
@@ -190,10 +190,11 @@ class OfflineRepository {
               name: 'OfflineRepository',
             );
           }
-        } else if (!isChild) {
+        } else if (isChild) {
+          await _reconcileChildTableSchema(doctype, tableName, meta);
+        } else {
           // Heal an existing parent table whose meta has evolved (e.g. a new
-          // title_field whose `__norm` column never got ALTER-added). Child
-          // tables don't carry `__norm` columns, so skip them here.
+          // title_field whose `__norm` column never got ALTER-added).
           await _reconcileParentTableSchema(doctype, tableName, meta);
         }
         _ensuredTables.add(tableName);
@@ -616,6 +617,15 @@ class OfflineRepository {
     // does its own PRAGMA + ALTER on rawDatabase and would deadlock inside
     // a transaction.
     await reconcileParentTableForMeta(doctype, tableName, parentMeta);
+    // Same for the child tables: LocalWriter drops a value whose column is
+    // missing rather than fail the save.
+    for (final e in childMetasByDoctype.entries) {
+      await _reconcileChildTableSchema(
+        e.key,
+        normalizeDoctypeTableName(e.key),
+        e.value,
+      );
+    }
 
     Map<String, Object?>? existing;
     try {
@@ -1028,6 +1038,8 @@ class OfflineRepository {
           await _executeDDL(
             buildChildSchemaDDL(childMeta, tableName: childTable),
           );
+        } else {
+          await _reconcileChildTableSchema(childDoctype, childTable, childMeta);
         }
         _ensuredTables.add(childTable);
       }
@@ -1093,6 +1105,9 @@ class OfflineRepository {
   /// then iterates meta-T2 (now refreshed) and crashes on
   /// `no such column`.
   ///
+  /// A child doctype ([DocTypeMeta.isTable]) is reconciled as a child table:
+  /// its own fields only, none of the parent's audit columns.
+  ///
   /// No-op if the table doesn't exist yet — the create path runs
   /// elsewhere ([ensureSchemaForClosure] / [_ensurePerDoctypeTable]).
   /// Bypasses [_ensuredTables] on purpose so re-entrant callers (e.g.
@@ -1105,7 +1120,60 @@ class OfflineRepository {
   ) async {
     final db = _database.rawDatabase;
     if (!await sqliteTableExists(db, tableName)) return;
-    await _reconcileParentTableSchema(doctype, tableName, meta);
+    if (meta.isTable) {
+      await _reconcileChildTableSchema(doctype, tableName, meta);
+    } else {
+      await _reconcileParentTableSchema(doctype, tableName, meta);
+    }
+  }
+
+  /// Child tables hold no audit, sync or `__norm` columns (`child_schema.dart`),
+  /// so only the meta's own fields are compared.
+  Future<void> _reconcileChildTableSchema(
+    String doctype,
+    String tableName,
+    DocTypeMeta meta,
+  ) async {
+    final db = _database.rawDatabase;
+    final actual = <String>{
+      for (final r in await db.rawQuery('PRAGMA table_info($tableName)'))
+        if (r['name'] case final String n) n,
+    };
+    if (actual.isEmpty) return;
+    final addedFields = <AddedField>[];
+    final addedIsLocal = <String>[];
+    final seen = <String>{...systemChildColumnNames};
+    for (final f in meta.fields) {
+      final name = f.fieldname;
+      if (name == null || !seen.add(name)) continue;
+      final sqlType = sqliteColumnTypeFor(f.fieldtype);
+      if (sqlType == null) continue;
+      if (!actual.contains(name)) {
+        addedFields.add(AddedField(name: name, sqlType: sqlType));
+      }
+      if (isLinkFieldType(f.fieldtype) &&
+          !actual.contains('${name}__is_local')) {
+        addedIsLocal.add(name);
+      }
+    }
+    if (addedFields.isEmpty && addedIsLocal.isEmpty) return;
+    try {
+      await MetaMigration.apply(
+        db,
+        MetaDiff(
+          doctype: doctype,
+          addedFields: addedFields,
+          removedFields: const [],
+          typeChanged: const [],
+          addedIsLocalFor: addedIsLocal,
+          addedNormFor: const [],
+          indexesToDrop: const [],
+        ),
+        tableName: tableName,
+      );
+    } catch (e, st) {
+      sdkLog('child table schema reconcile failed for $doctype — $e\n$st');
+    }
   }
 
   Future<void> _reconcileParentTableSchema(
