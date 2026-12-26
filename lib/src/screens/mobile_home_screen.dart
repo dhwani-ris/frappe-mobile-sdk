@@ -4,6 +4,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import '../models/link_filter_result.dart';
 import '../sdk/frappe_sdk.dart';
+import '../ui/dialogs/confirm_logout.dart';
 import '../ui/document_list_screen.dart';
 import '../ui/widgets/form_builder.dart' show FieldChangeHandler, FormValidator;
 import '../ui/widgets/screen_helpers.dart';
@@ -34,7 +35,9 @@ class MobileHomeScreen extends StatefulWidget {
   /// Renders as a child in a Column with dividers (no need to add dividers).
   ///
   /// `errorCount` is the number of stuck outbox rows for this doctype
-  /// (failed/blocked/conflict). Apps customizing the tile should
+  /// (failed/blocked/conflict), plus one when the doctype's records could not
+  /// be read, in which case `count` and `dirtyCount` are 0 but mean "unknown".
+  /// Apps customizing the tile should
   /// surface it visibly — the default tile renders a red `⚠ N error`
   /// segment when `errorCount > 0`.
   final Widget Function(
@@ -152,6 +155,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       final groups = await widget.sdk.meta.getMobileFormGroups();
       final counts = <String, int>{};
       final dirtyCounts = <String, int>{};
+      final errorCounts = <String, int>{};
 
       for (final doctype in groups.values.expand((l) => l)) {
         try {
@@ -165,12 +169,13 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           sdkLog('MobileHomeScreen: count load for $doctype failed — $e\n$st');
           counts[doctype] = 0;
           dirtyCounts[doctype] = 0;
+          // Keeps the tile from reading "all synced" or "No records yet".
+          errorCounts[doctype] = 1;
         }
       }
 
       // One pendingErrors() call covers every doctype — bucket by
       // doctype so each tile can surface its own error count.
-      final errorCounts = <String, int>{};
       final controller = widget.sdk.syncController;
       if (controller != null) {
         try {
@@ -510,15 +515,15 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   }
 
   Future<void> _handleLogout() async {
-    final confirmed = await showConfirmDialog(
+    final confirmed = await confirmLogout(
       context,
-      title: 'Logout',
-      content: 'Are you sure you want to logout?',
-      confirmLabel: 'Logout',
-      confirmColor: const Color(0xFFD32F2F),
+      widget.sdk,
+      syncNow: widget.onSyncPressed,
     );
-
-    if (confirmed != true || !mounted) return;
+    if (!confirmed || !mounted) {
+      if (mounted) unawaited(_load()); // a sync may have run from the dialog
+      return;
+    }
 
     final dismissLoading = showLoadingDialog(context);
 

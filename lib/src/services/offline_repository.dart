@@ -20,6 +20,7 @@ import '../database/daos/outbox_dao.dart';
 import '../database/daos/media_cache_dao.dart';
 import '../database/daos/pending_attachment_dao.dart';
 import '../models/outbox_row.dart';
+import '../models/unsynced_work.dart';
 import '../sync/payload_serializer.dart';
 import '../sync/pull_apply.dart';
 import 'local_writer.dart';
@@ -387,7 +388,7 @@ class OfflineRepository {
           'OfflineRepository.getDirtyDocuments: doctype_meta scan failed '
           '— $e\n$st',
         );
-        return const [];
+        rethrow;
       }
     }
     if (tableByDoctype.isEmpty) return const [];
@@ -415,7 +416,7 @@ class OfflineRepository {
         'OfflineRepository.getDirtyDocuments: sqlite_master scan failed '
         '— $e\n$st',
       );
-      return const [];
+      rethrow;
     }
 
     // `\b` guards against false positives on a hypothetical `*_sync_status*`
@@ -455,9 +456,41 @@ class OfflineRepository {
           'OfflineRepository.getDirtyDocuments: query failed for $dt '
           '— $e\n$st',
         );
+        rethrow;
       }
     }
     return out;
+  }
+
+  /// Everything that exists only on this device: documents the server has not
+  /// accepted and attachments that have not uploaded.
+  ///
+  /// Reads the outbox as well as the `docs__*` tables, so queued work is found
+  /// even when its row is missing or offline mode was switched off meanwhile.
+  /// Throws when the database cannot be read: an unknown amount of unsynced
+  /// work must not look like none.
+  Future<UnsyncedWork> unsyncedWork() async {
+    final db = _database.rawDatabase;
+    final uuidsByDoctype = <String, Set<String>>{};
+    for (final doc in await getDirtyDocuments()) {
+      (uuidsByDoctype[doc.doctype] ??= {}).add(doc.localId);
+    }
+    final queued = await db.query(
+      'outbox',
+      distinct: true,
+      columns: ['doctype', 'mobile_uuid'],
+      where: 'state != ?',
+      whereArgs: [OutboxState.done.wireName],
+    );
+    for (final row in queued) {
+      (uuidsByDoctype[row['doctype'] as String] ??= {}).add(
+        row['mobile_uuid'] as String,
+      );
+    }
+    return UnsyncedWork(
+      documents: uuidsByDoctype.map((dt, uuids) => MapEntry(dt, uuids.length)),
+      attachments: await PendingAttachmentDao(db).countUnresolved(),
+    );
   }
 
   // ===== Phase 4: Offline-first save surface =====

@@ -27,6 +27,9 @@ class _SyncStatusScreenState extends State<SyncStatusScreen> {
   List<Document> _dirtyDocuments = [];
   bool _isLoading = true;
 
+  /// The pending list could not be read, so nothing may be called synced.
+  bool _loadFailed = false;
+
   @override
   void initState() {
     super.initState();
@@ -43,12 +46,15 @@ class _SyncStatusScreenState extends State<SyncStatusScreen> {
       final dirty = await widget.repository.getDirtyDocuments();
       setState(() {
         _dirtyDocuments = dirty;
+        if (_loadFailed) _syncStatus = null;
+        _loadFailed = false;
         _isLoading = false;
       });
     } catch (e, st) {
       sdkLog('SyncStatusScreen._loadDirtyDocuments failed — $e\n$st');
       setState(() {
         _syncStatus = sdkTr('Error loading documents: {0}', [e]);
+        _loadFailed = true;
         _isLoading = false;
       });
     }
@@ -219,6 +225,37 @@ class _SyncStatusScreenState extends State<SyncStatusScreen> {
     );
   }
 
+  Widget _buildLoadFailed() => Center(
+    child: Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          const Icon(Icons.error_outline, size: 64, color: Colors.red),
+          const SizedBox(height: 16),
+          Text(
+            sdkTr('Records on this device could not be read'),
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            sdkTr(
+              'Some may not be synced. Do not log out or clear the app data.',
+            ),
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Colors.grey[600]),
+          ),
+          const SizedBox(height: 16),
+          OutlinedButton(
+            onPressed: _loadDirtyDocuments,
+            child: Text(sdkTr('Try again')),
+          ),
+        ],
+      ),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -281,6 +318,8 @@ class _SyncStatusScreenState extends State<SyncStatusScreen> {
           Expanded(
             child: _isLoading
                 ? const Center(child: CircularProgressIndicator())
+                : _loadFailed
+                ? _buildLoadFailed()
                 : _dirtyDocuments.isEmpty
                 // Original used `Center(Column(...))` with no surrounding
                 // Padding and a bold title — EmptyStateWidget's canonical

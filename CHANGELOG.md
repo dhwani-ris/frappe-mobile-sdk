@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`MobileHomeScreen` no longer discards unsynced work after one "Are you sure?".** Its Logout wiped every table and every staged attachment without checking for unsynced records. It now counts them first, offers "Sync now", and asks the user to type LOGOUT before discarding any. With nothing unsynced, the question is the same as before.
+- **A failed local read no longer shows "All documents synced".** `OfflineRepository.getDirtyDocuments()` returned an empty list when the database could not be read, and `SyncStatusScreen` showed a green tick for it. The screen now says that the records could not be read and offers "Try again". On `MobileHomeScreen`, a doctype that could not be counted shows an error in place of "all synced" or "No records yet".
+
+### Added
+
+- `confirmLogout(context, sdk)`: the same guarded question for apps with their own logout button. `FrappeSDK.logout()` still wipes without asking, so call this first.
+- `FrappeSDK.unsyncedWork()`: documents per doctype and attachments that exist only on the device, including attachments that failed or were refused.
+- `showLogoutGuardDialog` and `showForceLogoutConfirm` take an optional `attachmentCount`. `showForceLogoutConfirm` accepts `perDoctypeCounts: null` when the counts could not be read.
+
 ### Changed
+
+- **`OfflineRepository.getDirtyDocuments()`, `SyncService.getSyncStats()` and `UnifiedResolver.count()` now throw when the local database cannot be read.** They used to return an empty list or 0. A table that does not exist yet still counts as 0, and a doctype without one is still skipped. If your app calls these outside a `try`, handle the error.
 
 - **Online-first Link pickers search the server, so every record of a large target is reachable.**
   - Until now a picker loaded the first 5,000 rows of its target once and filtered them in memory. The typed text never reached the server, so any record past that page could not be found, and nothing said so.

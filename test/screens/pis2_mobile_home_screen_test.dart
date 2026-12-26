@@ -51,6 +51,7 @@ Future<FrappeSDK> _sdk({
     for (final s in buildParentSchemaDDL(meta, tableName: table)) {
       await db.rawDatabase.execute(s);
     }
+    await db.doctypeMetaDao.setTableName('Task', table);
     for (var i = 0; i < dirty + synced; i++) {
       await db.rawDatabase.insert(table, {
         'mobile_uuid': 'u$i',
@@ -85,6 +86,8 @@ Future<void> _settle(
   }
   await tester.pump();
 }
+
+final _dialog = find.byType(AlertDialog);
 
 void main() {
   setUpAll(() {
@@ -348,13 +351,142 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     await tester.tap(find.text('Logout'));
-    await tester.pump();
+    await _settle(tester, until: () => _dialog.evaluate().isNotEmpty);
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.text('Are you sure you want to logout?'), findsOneWidget);
     await tester.tap(find.text('Cancel'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     expect(loggedOut, 0);
+  });
+
+  group('logout with unsynced work', () {
+    Future<List<int>> openLogout(WidgetTester tester, FrappeSDK sdk) async {
+      final loggedOut = <int>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MobileHomeScreen(
+            sdk: sdk,
+            appTitle: 'Demo',
+            onLogout: () async => loggedOut.add(1),
+            onSyncPressed: () => sdk.database.rawDatabase.update(
+              normalizeDoctypeTableName('Task'),
+              {'sync_status': 'synced'},
+              where: 'mobile_uuid = ?',
+              whereArgs: ['u0'],
+            ),
+          ),
+        ),
+      );
+      await _settle(tester);
+      await tester.tap(find.byType(CircleAvatar));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.text('Logout'));
+      await _settle(tester, until: () => _dialog.evaluate().isNotEmpty);
+      await tester.pump(const Duration(milliseconds: 400));
+      return loggedOut;
+    }
+
+    testWidgets('offers to sync, and says how much would be lost', (
+      tester,
+    ) async {
+      final sdk = (await tester.runAsync(() => _sdk(dirty: 2)))!;
+      final loggedOut = await openLogout(tester, sdk);
+      expect(find.text('You have unsynced changes'), findsOneWidget);
+      expect(find.textContaining('2 unsynced records'), findsOneWidget);
+      expect(find.text('Are you sure you want to logout?'), findsNothing);
+      await tester.tap(find.text('Cancel'));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(loggedOut, isEmpty);
+    });
+
+    testWidgets('after a sync it counts again before it lets the user go', (
+      tester,
+    ) async {
+      final sdk = (await tester.runAsync(() => _sdk(dirty: 2)))!;
+      await openLogout(tester, sdk);
+      await tester.tap(find.text('Sync now'));
+      await _settle(
+        tester,
+        until: () =>
+            find.textContaining('1 unsynced records').evaluate().isNotEmpty,
+      );
+      expect(find.textContaining('1 unsynced records'), findsOneWidget);
+    });
+
+    testWidgets('discarding needs LOGOUT typed', (tester) async {
+      final sdk = (await tester.runAsync(() => _sdk(dirty: 2)))!;
+      final loggedOut = await openLogout(tester, sdk);
+      await tester.tap(find.text('Log out anyway'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Lose 2 unsynced records?'), findsOneWidget);
+      await tester.tap(find.text('Logout & Wipe'));
+      await tester.pump();
+      expect(loggedOut, isEmpty);
+    });
+
+    testWidgets('files alone are named as files, not as 0 records', (
+      tester,
+    ) async {
+      final sdk = (await tester.runAsync(() async {
+        final sdk = await _sdk();
+        await sdk.database.rawDatabase.insert('pending_attachments', {
+          'parent_uuid': 'u0',
+          'parent_doctype': 'Task',
+          'parent_fieldname': 'photo',
+          'local_path': '/tmp/a.jpg',
+          'state': 'failed',
+          'created_at': 1,
+        });
+        return sdk;
+      }))!;
+      await openLogout(tester, sdk);
+      expect(find.textContaining("1 files haven't"), findsOneWidget);
+      await tester.tap(find.text('Log out anyway'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Lose 1 files not uploaded?'), findsOneWidget);
+    });
+
+    testWidgets('an unreadable database is not treated as nothing to lose', (
+      tester,
+    ) async {
+      final sdk = (await tester.runAsync(() async {
+        final sdk = await _sdk(dirty: 2);
+        await sdk.database.rawDatabase.execute('DROP TABLE outbox');
+        return sdk;
+      }))!;
+      await openLogout(tester, sdk);
+      expect(find.text('Unsynced work could not be checked'), findsOneWidget);
+      await tester.tap(find.text('Log out anyway'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Lose any unsynced records?'), findsOneWidget);
+    });
+  });
+
+  testWidgets('a doctype whose records cannot be read shows an error', (
+    tester,
+  ) async {
+    final sdk = (await tester.runAsync(() async {
+      final sdk = await _sdk(synced: 2);
+      final table = normalizeDoctypeTableName('Task');
+      await sdk.database.rawDatabase.execute('DROP TABLE "$table"');
+      await sdk.database.rawDatabase.execute(
+        'CREATE TABLE "$table" (broken TEXT)',
+      );
+      return sdk;
+    }))!;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MobileHomeScreen(sdk: sdk, appTitle: 'Demo'),
+      ),
+    );
+    await _settle(tester);
+    expect(find.textContaining('all synced', findRichText: true), findsNothing);
+    expect(find.textContaining('1 error', findRichText: true), findsOneWidget);
   });
 
   testWidgets('no configured forms shows the empty state', (tester) async {

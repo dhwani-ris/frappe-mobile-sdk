@@ -115,6 +115,26 @@ void main() {
     expect(find.byType(CircularProgressIndicator), findsNothing);
   });
 
+  testWidgets(
+    'a load failure never reads as "all synced"; Try again recovers',
+    (tester) async {
+      final repo = _FakeRepo()..error = StateError('db locked');
+      await _pump(tester, repo, _FakeSync());
+      expect(find.text('All documents synced'), findsNothing);
+      expect(find.byIcon(Icons.check_circle), findsNothing);
+      expect(
+        find.text('Records on this device could not be read'),
+        findsOneWidget,
+      );
+
+      repo.error = null;
+      await tester.tap(find.text('Try again'));
+      await tester.pump();
+      expect(find.text('All documents synced'), findsOneWidget);
+      expect(find.textContaining('Error loading documents:'), findsNothing);
+    },
+  );
+
   testWidgets('refresh reloads the list', (tester) async {
     final repo = _FakeRepo();
     await _pump(tester, repo, _FakeSync());
