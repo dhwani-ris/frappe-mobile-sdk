@@ -759,7 +759,7 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
         if (field.fieldtype == 'Link' && field.fieldname != null) {
           final val = _formData[field.fieldname];
           if (val != null && val.toString().trim().isNotEmpty) {
-            _handleFetchFrom(field.fieldname!, val);
+            _handleFetchFrom(field.fieldname!, val, onOpen: true);
           }
         }
       }
@@ -1130,7 +1130,13 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
 
   /// Handles fetch_from: when a Link field changes, fetch the linked document
   /// and patch target fields (format: "link_field_name.source_field_name").
-  Future<void> _handleFetchFrom(String changedFieldName, dynamic value) async {
+  /// [onOpen]: the document was opened and nothing changed, so a
+  /// `fetch_if_empty` target keeps the value it has.
+  Future<void> _handleFetchFrom(
+    String changedFieldName,
+    dynamic value, {
+    bool onOpen = false,
+  }) async {
     if (widget.fetchLinkedDocument == null) return;
 
     final fieldsToUpdate = <DocField>[];
@@ -1166,6 +1172,10 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
 
       final updates = <String, dynamic>{};
       for (final targetField in fieldsToUpdate) {
+        if (onOpen &&
+            targetField.keepsOnOpen(_formData[targetField.fieldname])) {
+          continue;
+        }
         final parts = targetField.fetchFrom!.split('.');
         final sourceFieldName = parts[1].trim();
         if (linkedData.containsKey(sourceFieldName)) {
@@ -1196,7 +1206,7 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
           }
         }
         if (updatedFieldMeta?.fieldtype == FieldTypes.link) {
-          _handleFetchFrom(entry.key, entry.value.toString());
+          _handleFetchFrom(entry.key, entry.value.toString(), onOpen: onOpen);
         }
       }
     } catch (e) {

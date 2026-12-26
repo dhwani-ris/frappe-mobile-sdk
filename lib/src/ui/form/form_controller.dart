@@ -440,6 +440,7 @@ class FormController extends ChangeNotifier {
   /// initialData) that is the SOURCE of a fetch_from edge. Call once after
   /// [fetchLinkedDocument] is wired so an edit-form prefilled with a Link
   /// populates its fetch targets (e.g. patient_name/doctor from patient).
+  /// A `fetch_if_empty` target that has a value keeps it.
   /// Idempotent: re-fetching writes the same values via ChangeSource.system.
   void runInitialFetchFrom() {
     if (fetchLinkedDocument == null) return;
@@ -449,11 +450,11 @@ class FormController extends ChangeNotifier {
       final v = _rawValues[name];
       if (v == null || v.toString().trim().isEmpty) continue;
       if (_graph.fetchTargetsOf(name).isEmpty) continue;
-      _runFetchFrom(name);
+      _runFetchFrom(name, onOpen: true);
     }
   }
 
-  void _runFetchFrom(String changed) {
+  void _runFetchFrom(String changed, {bool onOpen = false}) {
     final targets = _graph.fetchTargetsOf(changed);
     if (targets.isEmpty || fetchLinkedDocument == null) return;
     final linkField = _meta.fields.firstWhere(
@@ -475,6 +476,7 @@ class FormController extends ChangeNotifier {
             (f) => f.fieldname == tgtName,
             orElse: () => DocField(fieldtype: '_missing_'),
           );
+          if (onOpen && tgt.keepsOnOpen(_rawValues[tgtName])) continue;
           final src = tgt.fetchFrom!.split('.')[1].trim();
           if (linked.containsKey(src)) {
             setValue(
