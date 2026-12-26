@@ -50,29 +50,58 @@ String _extractFirstUsefulLine(String raw) {
   // written for the user.
   if (s.startsWith('BlockedByUpstream ')) {
     final dash = s.indexOf(' — ');
-    return dash < 0 ? '' : s.substring(dash + 3).trim();
-  }
-
-  // Strip common exception prefixes so the user sees the message, not
-  // the wrapper class.
-  for (final prefix in const [
-    'ValidationException: ',
-    'LinkValidationError: ',
-    'frappe.exceptions.LinkValidationError: ',
-    'frappe.exceptions.ValidationError: ',
-    'frappe.exceptions.MandatoryError: ',
-    'frappe.exceptions.PermissionError: ',
-    'MandatoryError: ',
-    'PermissionError: ',
-    'TimestampMismatchError: ',
-    'Exception: ',
-    'ApiException: ',
-  ]) {
-    if (s.startsWith(prefix)) {
-      s = s.substring(prefix.length);
-      break;
+    if (dash < 0) return '';
+    s = s.substring(dash + 3).trim();
+    // An attachment names its file and field before the reason.
+    final lead = _attachmentLead.stringMatch(s);
+    if (lead != null) {
+      final reason = _readable(s.substring(lead.length));
+      return '$lead${reason.isEmpty ? 'Could not be uploaded' : reason}';
     }
   }
+  return _readable(s);
+}
+
+/// `<file> (<field>) — `, as the attachment pipeline writes it.
+final _attachmentLead = RegExp(r'^.+? \([^()]+\) — ');
+
+/// Wrapper classes and lead-ins that say nothing to the user. More than one
+/// can precede the message.
+final _wrapper = RegExp(
+  r'^(?:(?:frappe\.exceptions\.)?'
+  r'(?:LinkValidationError|ValidationError|MandatoryError|PermissionError)'
+  r'|TimestampMismatchError|ValidationException|ApiException|AuthException'
+  r'|NetworkException|FrappeException|Exception|Request failed|Upload failed)'
+  r': ',
+);
+
+/// Dart's own text for a connection that failed.
+final _connectionFailure = RegExp(
+  r'^(?:ClientException|SocketException|HttpException|HandshakeException'
+  r'|TimeoutException)\b',
+);
+
+final _httpStatus = RegExp(r'\s*\(Status: (\d+|null)\)');
+final _htmlPage = RegExp(
+  r'<(?:!doctype|html|head|body)\b',
+  caseSensitive: false,
+);
+
+/// [text] without the parts written for a developer, or an empty string when
+/// nothing else is in it.
+String _readable(String text) {
+  var s = text.trim();
+  for (var m = _wrapper.firstMatch(s); m != null; m = _wrapper.firstMatch(s)) {
+    s = s.substring(m.end);
+  }
+  if (_connectionFailure.hasMatch(s)) return 'Could not reach the server';
+
+  final status = _httpStatus.firstMatch(s);
+  if (status != null) {
+    if (status[1] == '413') return 'Too large for the server';
+    s = s.substring(0, status.start);
+  }
+  if (_htmlPage.hasMatch(s)) return '';
 
   // A trailing period reads odd as a headline — drop it.
   if (s.endsWith('.')) s = s.substring(0, s.length - 1);
@@ -165,7 +194,15 @@ OutboxErrorText humanizeOutboxError(OutboxRow row) {
           break;
       }
       headline = firstLine.isNotEmpty ? firstLine : fallback;
-      detail = raw.isEmpty ? fallbackDetail : raw;
+      if (raw.isEmpty) {
+        detail = fallbackDetail;
+      } else if (code == ErrorCode.NETWORK || code == ErrorCode.TIMEOUT) {
+        // The raw text of a lost connection explains nothing to the user, but
+        // support needs it.
+        detail = '$fallbackDetail\n\n$raw';
+      } else {
+        detail = raw;
+      }
       break;
 
     case OutboxState.pending:
