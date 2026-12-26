@@ -283,7 +283,8 @@ class OutboxDao {
   /// Queues again the rows whose problem may have gone by itself:
   /// - `failed` because the server could not be reached or was busy;
   /// - `blocked` behind another record, or behind a file that did not upload.
-  ///   One whose file the server refused stays: it needs another file.
+  ///   One whose file the server refused stays, because it needs another file,
+  ///   unless it has more files to upload.
   ///
   /// A refused record stays where it is. Sent again unchanged, it would be
   /// refused again.
@@ -295,6 +296,10 @@ class OutboxDao {
           OR (state = ? AND NOT EXISTS (
                 SELECT 1 FROM pending_attachments a
                  WHERE a.top_parent_uuid = outbox.mobile_uuid AND a.state = ?))
+          OR (state = ? AND EXISTS (
+                SELECT 1 FROM pending_attachments a
+                 WHERE a.top_parent_uuid = outbox.mobile_uuid
+                   AND a.state NOT IN (?, ?)))
       ''',
       [
         OutboxState.pending.wireName,
@@ -303,6 +308,9 @@ class OutboxDao {
         ErrorCode.TIMEOUT.wireName,
         OutboxState.blocked.wireName,
         AttachmentState.rejected.wireName,
+        OutboxState.blocked.wireName,
+        AttachmentState.rejected.wireName,
+        AttachmentState.done.wireName,
       ],
     );
   }

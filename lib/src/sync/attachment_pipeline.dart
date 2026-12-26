@@ -128,14 +128,37 @@ class AttachmentPipeline {
   /// Returns `pending_attachments.id` -> result for every row resolved in this
   /// pass. Throws [BlockedByUpstream] if any attachment cannot be resolved —
   /// that is the push gate.
+  ///
+  /// A file the server refuses does not stop the ones after it. A failed upload
+  /// does, because without a connection each further file would only add its own
+  /// retries. Files that failed before are tried last, so one that never gets
+  /// through does not keep the others waiting for good.
+  ///
+  /// [only] limits the pass to these `pending_attachments` ids.
   Future<Map<int, AttachmentUploadResult>> resolveForTopParent(
-    String topParentUuid,
-  ) async {
-    final outstanding = await dao.findUnresolvedForTopParent(topParentUuid);
+    String topParentUuid, {
+    Set<int>? only,
+  }) async {
+    final outstanding = [
+      for (final p in await dao.findUnresolvedForTopParent(topParentUuid))
+        if (only == null || only.contains(p.id)) p,
+    ];
+    bool failedBefore(PendingAttachment p) => p.state == AttachmentState.failed;
     final results = <int, AttachmentUploadResult>{};
-    for (final p in outstanding) {
-      results[p.id] = await _resolveOne(p);
+    BlockedByUpstream? refused;
+    for (final p in [
+      ...outstanding.where((p) => !failedBefore(p)),
+      ...outstanding.where(failedBefore),
+    ]) {
+      try {
+        results[p.id] = await _resolveOne(p);
+      } on BlockedByUpstream catch (e) {
+        final state = (await dao.findById(p.id))?.state;
+        if (state != AttachmentState.rejected) throw refused ?? e;
+        refused ??= e;
+      }
     }
+    if (refused != null) throw refused;
     return results;
   }
 

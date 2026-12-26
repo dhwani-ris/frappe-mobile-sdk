@@ -42,12 +42,14 @@ void main() {
     fields: [
       DocField(fieldname: 'title', fieldtype: 'Data', label: 'Title'),
       DocField(fieldname: 'status', fieldtype: 'Data', label: 'Status'),
+      DocField(fieldname: 'front', fieldtype: 'Attach Image', label: 'Front'),
       DocField(
         fieldname: 'photo',
         fieldtype: 'Attach Image',
         label: 'Photo',
         reqd: photoMandatory,
       ),
+      DocField(fieldname: 'back', fieldtype: 'Attach Image', label: 'Back'),
       DocField(
         fieldname: 'people',
         fieldtype: 'Table',
@@ -391,6 +393,204 @@ void main() {
     expect(await outbox(), isEmpty);
   });
 
+  group('several attachments', () {
+    Future<void> saveThree() => save('v1', {
+      'title': 'A',
+      'front': file('front.jpg'),
+      'photo': file('photo.jpg'),
+      'back': file('back.jpg'),
+    });
+
+    test('one the server refuses does not keep the others off the '
+        'document', () async {
+      server.refuses.add('photo.jpg');
+      await saveThree();
+      await engine().runOnce();
+
+      final doc = server.docs['V-1']!;
+      expect(doc['front'], '/files/front.jpg');
+      expect(doc['back'], '/files/back.jpg');
+      expect(doc.containsKey('photo'), isFalse);
+      expect(server.sent.toString(), isNot(contains('pending:')));
+      final row = (await outbox()).single;
+      expect(row['state'], 'blocked');
+      expect(row['error_message'], contains('photo.jpg'));
+      expect((await local('v1'))['sync_status'], 'dirty');
+
+      // Nothing is sent again until the user deals with the refused file.
+      server.log.clear();
+      await engine().runOnce();
+      expect(server.log, isEmpty);
+
+      final row1 = await local('v1');
+      await save('v1', {
+        'title': 'A',
+        'front': row1['front'],
+        'photo': file('smaller.jpg'),
+        'back': row1['back'],
+      });
+      await engine().runOnce();
+      expect(server.docs['V-1']!['photo'], '/files/smaller.jpg');
+      expect(server.docs['V-1']!['front'], '/files/front.jpg');
+      expect(await outbox(), isEmpty);
+      expect((await local('v1'))['sync_status'], 'synced');
+    });
+
+    test('one the server refuses does not stop a later upload that was '
+        'dropped', () async {
+      server.refuses.add('front.jpg');
+      server.stuck.add('back.jpg');
+      await saveThree();
+      await engine().runOnce();
+      expect(server.docs['V-1']!['photo'], '/files/photo.jpg');
+      expect(server.docs['V-1']!.containsKey('back'), isFalse);
+
+      server.stuck.clear();
+      await engine().runOnce();
+      expect(server.docs['V-1']!['back'], '/files/back.jpg');
+      expect((await outbox()).single['error_message'], contains('front.jpg'));
+    });
+
+    test('one that never uploads does not keep the others off the document, '
+        'and the document is not saved again while it is stuck', () async {
+      server.stuck.add('front.jpg');
+      await saveThree();
+      await engine().runOnce();
+      expect(server.log, ['POST A', 'upload front.jpg']);
+
+      server.log.clear();
+      await engine().runOnce();
+      expect(server.log, [
+        'upload photo.jpg',
+        'upload back.jpg',
+        'upload front.jpg',
+        'PUT V-1',
+      ]);
+      expect(server.docs['V-1']!['photo'], '/files/photo.jpg');
+      expect(server.docs['V-1']!['back'], '/files/back.jpg');
+
+      server.log.clear();
+      await engine().runOnce();
+      expect(server.log, ['upload front.jpg']);
+
+      server.stuck.clear();
+      await engine().runOnce();
+      expect(server.docs['V-1']!['front'], '/files/front.jpg');
+      expect(await outbox(), isEmpty);
+    });
+
+    test('the uploaded ones are sent again when that request was '
+        'dropped', () async {
+      server.refuses.add('front.jpg');
+      server.putDrops = 2;
+      await saveThree();
+      await engine().runOnce();
+      expect(server.docs['V-1']!.containsKey('photo'), isFalse);
+
+      await engine().runOnce();
+      expect(server.docs['V-1']!['photo'], '/files/photo.jpg');
+      expect((await outbox()).single['state'], 'blocked');
+    });
+
+    test('the uploaded ones reach a document that was edited on the '
+        'server', () async {
+      server.uploadFails = true;
+      await saveThree();
+      await engine().runOnce();
+      server.edit('V-1', {'status': 'Approved'});
+
+      server.uploadFails = false;
+      server.refuses.add('front.jpg');
+      await engine().runOnce();
+      expect(server.docs['V-1']!['photo'], '/files/photo.jpg');
+      expect(server.docs['V-1']!['status'], 'Approved');
+      expect((await outbox()).single['state'], 'blocked');
+    });
+
+    test('a transformer that submits does not do so without the stuck '
+        'one', () async {
+      server.stuck.add('front.jpg');
+      await saveThree();
+      await engine().runOnce();
+      // The document is there as a draft; the app now submits on push.
+      await engine(transformer: (_, p, _) => {...p, 'docstatus': 1}).runOnce();
+      expect(server.docs['V-1']!['docstatus'], 0);
+      expect((await outbox()).single['state'], 'blocked');
+    });
+
+    test(
+      'a refused one in a child row leaves the other rows complete',
+      () async {
+        server.refuses.add('x.pdf');
+        await save('v1', {
+          'title': 'A',
+          'papers': [
+            {'label': 'x', 'scan': file('x.pdf')},
+            {'label': 'y', 'scan': file('y.pdf')},
+          ],
+        });
+        await engine().runOnce();
+
+        final papers = server.docs['V-1']!['papers'] as List;
+        expect(papers.map((p) => (p as Map)['label']), ['x', 'y']);
+        expect((papers.last as Map)['scan'], '/files/y.pdf');
+        expect(server.sent.toString(), isNot(contains('pending:')));
+        expect((await outbox()).single['state'], 'blocked');
+      },
+    );
+
+    test('without documents first, the document still waits for all of '
+        'them', () async {
+      server.refuses.add('front.jpg');
+      await saveThree();
+      await engine(documentsFirst: false).runOnce();
+      // The rest are uploaded, so replacing the refused one is quick.
+      expect(server.log, [
+        'upload front.jpg',
+        'upload photo.jpg',
+        'upload back.jpg',
+      ]);
+      expect(server.docs, isEmpty);
+    });
+
+    for (final trouble in ['refused', 'dropped']) {
+      test('a mandatory one goes with the document although an optional one '
+          'before it was $trouble', () async {
+        photoMandatory = true;
+        await provision();
+        (trouble == 'refused' ? server.refuses : server.stuck).add('front.jpg');
+        await saveThree();
+        await engine().runOnce();
+
+        expect(server.log.take(2), ['upload photo.jpg', 'POST A']);
+        expect(server.sent.first['photo'], '/files/photo.jpg');
+        expect(server.sent.toString(), isNot(contains('pending:')));
+        expect((await outbox()).single['state'], 'blocked');
+
+        server.refuses.clear();
+        server.stuck.clear();
+        await db.update('pending_attachments', {
+          'state': 'pending',
+        }, where: "state = 'rejected'");
+        await engine().runOnce();
+        final doc = server.docs['V-1']!;
+        expect(doc['front'], '/files/front.jpg');
+        expect(doc['back'], '/files/back.jpg');
+        expect(await outbox(), isEmpty);
+      });
+    }
+
+    test('the document waits while a mandatory one does not upload', () async {
+      photoMandatory = true;
+      await provision();
+      server.stuck.add('photo.jpg');
+      await saveThree();
+      await engine().runOnce();
+      expect(server.docs, isEmpty);
+      expect((await outbox()).single['error_message'], contains('photo.jpg'));
+    });
+  });
+
   group('attachments still go first when', () {
     test('the attachment is mandatory', () async {
       photoMandatory = true;
@@ -422,9 +622,13 @@ class _Server {
   final log = <String>[];
   bool uploadFails = false;
   int uploadDrops = 0;
+  int putDrops = 0;
 
   /// Names of the files the server will not take.
   final refuses = <String>{};
+
+  /// Names of the files whose upload never gets through.
+  final stuck = <String>{};
   Future<void> Function()? onSend;
   int _names = 0;
   int _clock = 0;
@@ -455,6 +659,7 @@ class _Server {
     }
     final doc = docs[name]!;
     if (method == 'PUT') {
+      if (putDrops-- > 0) throw NetworkError(message: 'connection dropped');
       sent.add(payload);
       if (payload['modified'] != doc['modified']) {
         throw TimestampMismatchError();
@@ -479,7 +684,7 @@ class _Server {
         'exc_type': 'MaxFileSizeReachedError',
       });
     }
-    if (uploadFails || uploadDrops-- > 0) {
+    if (uploadFails || stuck.contains(fileName) || uploadDrops-- > 0) {
       throw NetworkError(message: 'connection dropped');
     }
     return {'name': fileName, 'file_url': '/files/$fileName'};

@@ -314,11 +314,11 @@ final sdk = FrappeSDK(
 2. In the transaction that stores the server's reply, the outbox row becomes an `UPDATE` that carries only the attachments. If the app closes at any point, the next sync continues from there.
 3. Once no documents are left to send, the attachments upload and that `UPDATE` puts them on their documents.
 
-The document keeps `sync_status = 'dirty'` until step 3 succeeds. If a file cannot upload, its outbox row is `blocked` and names the file, and the user can still edit and sync the document.
+The document keeps `sync_status = 'dirty'` until step 3 succeeds. If a file cannot upload, its outbox row is `blocked` and names the file, and the user can still edit and sync the document. The document's other files are put on it without waiting for that one.
 
 Attachments still go first when sending them later could not work:
 
-- the attachment is in a mandatory field, on the document or on a child row;
+- the attachment is in a mandatory field, on the document or on a child row. The document's other attachments still follow it;
 - the document has a submit or cancel queued, or your `payloadTransformer` sets `docstatus` to 1.
 
 Before you turn it on, check that your server accepts it:
