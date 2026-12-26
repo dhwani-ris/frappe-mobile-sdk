@@ -237,6 +237,39 @@ void main() {
     },
   );
 
+  test('resolveConflict pullAndOverwriteLocal: the waiting submit is gone '
+      'before the edit that holds it is closed', () async {
+    final dao = _DaoSeesClose(db);
+    final id = await dao.insertPending(
+      doctype: 'Customer',
+      mobileUuid: 'u-conflict',
+      operation: OutboxOperation.update,
+    );
+    await dao.markConflict(id, errorMessage: 'mismatch');
+    final submitId = await dao.insertPending(
+      doctype: 'Customer',
+      mobileUuid: 'u-conflict',
+      operation: OutboxOperation.submit,
+    );
+    await dao.markBlocked(submitId, reason: 'waits for the edit');
+
+    await SyncController(
+      outboxDao: dao,
+      notifier: SyncStateNotifier(),
+      runPull: () async => <String>{},
+      runPullForDoctypes: (_) async {},
+      runPush: () async {},
+      fetchSingleDoc: noopFetch,
+      applySingleDoc: noopApply,
+      resolveServerName: (dt, uuid) async => 'CUST-1',
+    ).resolveConflict(
+      outboxId: id,
+      action: ConflictAction.pullAndOverwriteLocal,
+    );
+
+    expect(dao.queuedAtClose, [OutboxOperation.update]);
+  });
+
   test('resolveConflict pullAndOverwriteLocal: a submit waiting behind the '
       'discarded edit is dropped, another document\'s is not', () async {
     final id = await outbox.insertPending(
@@ -584,4 +617,21 @@ void main() {
     expect(emitted, [true, false]);
     await sub.cancel();
   });
+}
+
+/// Notes what is still queued at the moment a row is closed. A push can start
+/// right then, or the app can be stopped.
+class _DaoSeesClose extends OutboxDao {
+  _DaoSeesClose(super.db) : _db = db;
+  final DatabaseExecutor _db;
+  List<OutboxOperation>? queuedAtClose;
+
+  @override
+  Future<void> markDone(int id, {required String serverName}) async {
+    queuedAtClose = [
+      for (final r in await _db.query('outbox', orderBy: 'id'))
+        OutboxOperation.values.firstWhere((o) => o.wireName == r['operation']),
+    ];
+    await super.markDone(id, serverName: serverName);
+  }
 }

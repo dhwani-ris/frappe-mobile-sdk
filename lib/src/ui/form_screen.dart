@@ -543,21 +543,18 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
 
   /// True if document is submitted (docstatus == 1). Form is read-only when submitted.
   ///
-  /// Not while the submit is still held on this device, or was refused: the
-  /// server has a draft, and the user has to be able to correct it. A request
-  /// that got no answer may have been accepted, and a save carries `docstatus`
-  /// too, so after one of those the record stays read-only.
+  /// Not when the server refused to create the document: it has nothing then,
+  /// and the user has to be able to correct it. For a document the server
+  /// already has, the queue cannot tell. A save carries `docstatus`, so one
+  /// that was accepted submitted the document, even when its reply was lost and
+  /// the row shows another error since. Those stay read-only.
   bool get _isSubmitted {
-    final submitNotAccepted = _syncErrorRows.any(
+    final createRefused = _syncErrorRows.any(
       (r) =>
-          r.operation == OutboxOperation.submit &&
-          (r.state == OutboxState.blocked || r.state == OutboxState.paused),
+          r.operation == OutboxOperation.insert &&
+          r.state == OutboxState.paused,
     );
-    final unanswered = _syncErrorRows.any(
-      (r) =>
-          r.errorCode == ErrorCode.NETWORK || r.errorCode == ErrorCode.TIMEOUT,
-    );
-    if (submitNotAccepted && !unanswered) return false;
+    if (createRefused) return false;
     final d = _currentDocData['docstatus'];
     if (d == null) return false;
     if (d == 1) return true;

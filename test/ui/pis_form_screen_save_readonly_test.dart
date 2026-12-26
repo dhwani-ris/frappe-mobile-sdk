@@ -125,34 +125,53 @@ void main() {
       expect(subjectEnabled(tester), isFalse);
     });
 
-    for (final (state, editable) in [
-      (OutboxState.blocked, true),
-      (OutboxState.paused, true),
-      // It may have reached the server.
-      (OutboxState.failed, false),
+    // A save carries `docstatus`, so the server submits the record as soon as it
+    // takes the save. Only a refused create leaves nothing there.
+    for (final (operation, state, code, editable) in [
+      (OutboxOperation.insert, OutboxState.paused, ErrorCode.VALIDATION, true),
+      (OutboxOperation.insert, OutboxState.failed, ErrorCode.TIMEOUT, false),
+      (OutboxOperation.update, OutboxState.paused, ErrorCode.VALIDATION, false),
+      (OutboxOperation.update, OutboxState.failed, ErrorCode.TIMEOUT, false),
+      (OutboxOperation.update, OutboxState.failed, ErrorCode.UNKNOWN, false),
+      (OutboxOperation.update, OutboxState.conflict, null, false),
+      // The save before it was accepted.
+      (OutboxOperation.submit, OutboxState.paused, ErrorCode.VALIDATION, false),
+      (OutboxOperation.submit, OutboxState.failed, ErrorCode.TIMEOUT, false),
     ]) {
-      testWidgets('submitted on this device only, submit ${state.name}: '
-          '${editable ? 'editable' : 'read-only'}', (tester) async {
+      testWidgets('submitted on this device, ${operation.name} ${state.name} '
+          '${code?.name ?? ''}: ${editable ? 'editable' : 'read-only'}', (
+        tester,
+      ) async {
         await tester.runAsync(() async {
           final outbox = OutboxDao(appDb.rawDatabase);
-          final id = await outbox.insertPending(
+          Future<int> queue(OutboxOperation op) => outbox.insertPending(
             doctype: 'Task',
             mobileUuid: 'task-local-1',
-            operation: OutboxOperation.submit,
+            operation: op,
           );
+          final id = await queue(operation);
           await switch (state) {
-            OutboxState.blocked => outbox.markBlocked(id, reason: 'waits'),
             OutboxState.paused => outbox.markPaused(
               id,
-              errorCode: ErrorCode.VALIDATION,
+              errorCode: code!,
               errorMessage: 'refused',
+            ),
+            OutboxState.conflict => outbox.markConflict(
+              id,
+              errorMessage: 'changed on the server',
             ),
             _ => outbox.markFailed(
               id,
-              errorCode: ErrorCode.TIMEOUT,
+              errorCode: code!,
               errorMessage: 'no reply',
             ),
           };
+          if (operation != OutboxOperation.submit) {
+            await outbox.markBlocked(
+              await queue(OutboxOperation.submit),
+              reason: 'waits',
+            );
+          }
           await tester.pumpWidget(host(document: _doc(1)));
           await Future<void>.delayed(const Duration(milliseconds: 300));
         });
@@ -160,31 +179,6 @@ void main() {
         expect(subjectEnabled(tester), editable);
       });
     }
-
-    testWidgets('submitted on this device, the save got no reply: read-only, '
-        'it may have been accepted', (tester) async {
-      await tester.runAsync(() async {
-        final outbox = OutboxDao(appDb.rawDatabase);
-        Future<int> queue(OutboxOperation op) => outbox.insertPending(
-          doctype: 'Task',
-          mobileUuid: 'task-local-1',
-          operation: op,
-        );
-        await outbox.markFailed(
-          await queue(OutboxOperation.update),
-          errorCode: ErrorCode.TIMEOUT,
-          errorMessage: 'no reply',
-        );
-        await outbox.markBlocked(
-          await queue(OutboxOperation.submit),
-          reason: 'waits',
-        );
-        await tester.pumpWidget(host(document: _doc(1)));
-        await Future<void>.delayed(const Duration(milliseconds: 300));
-      });
-      await settle(tester);
-      expect(subjectEnabled(tester), isFalse);
-    });
 
     testWidgets(
       'cancelled (2) is read-only',

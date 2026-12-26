@@ -310,14 +310,14 @@ class SyncController {
             );
           }
         }
-        await outboxDao.markDone(outboxId, serverName: '');
         await _dropWaitingDocstatusChange(row);
+        await outboxDao.markDone(outboxId, serverName: '');
         return;
       }
       final snapshot = await fetchSingleDoc(row.doctype, serverName);
       await applySingleDoc(row.doctype, snapshot);
-      await outboxDao.markDone(outboxId, serverName: serverName);
       await _dropWaitingDocstatusChange(row);
+      await outboxDao.markDone(outboxId, serverName: serverName);
     } else {
       await outboxDao.resetToPending(outboxId);
       await runPush();
@@ -325,7 +325,8 @@ class SyncController {
   }
 
   /// The submit queued with a discarded edit belongs to it. Left in the queue,
-  /// it would submit the server's copy, which the user did not ask for.
+  /// it would submit the server's copy, which the user did not ask for. Called
+  /// before the edit is closed, because only that row holds the submit back.
   Future<void> _dropWaitingDocstatusChange(OutboxRow row) =>
       outboxDao.cancelWaitingDocstatusChange(
         doctype: row.doctype,

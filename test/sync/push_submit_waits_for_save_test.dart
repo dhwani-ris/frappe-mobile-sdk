@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:frappe_mobile_sdk/src/database/daos/outbox_dao.dart';
 import 'package:frappe_mobile_sdk/src/models/doc_field.dart';
 import 'package:frappe_mobile_sdk/src/models/doc_type_meta.dart';
 import 'package:frappe_mobile_sdk/src/models/outbox_row.dart';
@@ -116,6 +117,28 @@ void main() {
 
     expect(sent().last, 'DELETE');
   });
+
+  test(
+    'a record deleted while its submit waits is not submitted first',
+    () async {
+      failure = ServerRejection(status: 417, rawBody: '{}');
+      await save('second', docstatus: 1);
+      await fx.engine.runOnce();
+      fx.calls.clear();
+      final db = fx.db.rawDatabase;
+      await db.transaction(
+        (txn) => OutboxDao(txn).recordSave(
+          doctype: 'Visit',
+          mobileUuid: uuid,
+          operation: OutboxOperation.delete,
+        ),
+      );
+      await fx.engine.runOnce();
+
+      // The server would submit its old copy and then refuse the delete.
+      expect(sent(), ['DELETE']);
+    },
+  );
 
   test('a waiting submit goes by itself after an app restart', () async {
     failure = NetworkError(message: 'connection dropped');

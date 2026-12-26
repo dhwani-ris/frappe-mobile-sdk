@@ -101,6 +101,9 @@ class OutboxDao {
     if (operation == OutboxOperation.delete) {
       // DELETE collision rules: cancel any pending INSERT (with no
       // residual DELETE row), otherwise cancel UPDATEs and enqueue DELETE.
+      // A waiting SUBMIT goes with the UPDATE it waited for: sent alone, it
+      // would submit the server's copy, which then cannot be deleted. A
+      // waiting CANCEL stays, a submitted document needs it first.
       final hasInsert = existing.any((r) => r['operation'] == 'INSERT');
       if (hasInsert) {
         await _db.delete(
@@ -110,18 +113,10 @@ class OutboxDao {
         );
         return RecordSaveResult.cancelledLocally;
       }
-      await _db.delete(
-        'outbox',
-        where:
-            'doctype = ? AND mobile_uuid = ? AND operation = ? '
-            'AND $_collapsableStateInClause',
-        whereArgs: [
-          doctype,
-          mobileUuid,
-          'UPDATE',
-          ..._collapsableStateWireNames,
-        ],
-      );
+      await _cancelWaiting(doctype, mobileUuid, const [
+        OutboxOperation.update,
+        OutboxOperation.submit,
+      ]);
       await insertPending(
         doctype: doctype,
         mobileUuid: mobileUuid,
