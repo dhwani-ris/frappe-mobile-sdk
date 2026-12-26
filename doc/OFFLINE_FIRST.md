@@ -311,6 +311,7 @@ Before you turn it on, check that your server accepts it:
 
 - Server code that runs on save (`validate`, `on_update`, webhooks, notifications) runs once for the document and again for its attachments.
 - People using the server see the document without its files until they arrive.
+- A server rule that needs the file, such as "a completed visit needs a photo" in `validate`, refuses the document, because the file has not arrived yet. Enforce it on the form, or at approval, instead.
 - If someone edits the document on the server while a file waits, their edits are kept, with one exception. A child table that holds a waiting attachment is sent in full, so it replaces their changes to that table. With a `payloadTransformer`, the whole document is sent again, so this applies to every child table.
 
 ### Server-side relink
