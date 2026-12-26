@@ -72,6 +72,10 @@ typedef PayloadTransformerFn =
 
 /// Top-level orchestrator for the offline-first push path. Spec §5.2.
 ///
+/// With [sendDocumentsBeforeAttachments], a row whose attachments are still
+/// waiting is sent without them, then re-queued to carry only the attachments
+/// ([kSyncOpAttachments]). See that field for when this applies.
+///
 /// Pipeline per outbox row:
 ///   1. Upload pending attachments (AttachmentPipeline).
 ///   2. Assemble the payload (PayloadAssembler → UuidRewriter).
@@ -129,6 +133,21 @@ class PushEngine {
   /// and before HTTP dispatch. See [PayloadTransformerFn].
   final PayloadTransformerFn? payloadTransformer;
 
+  /// When true, a document reaches the server without waiting for its
+  /// attachments, so a slow or stuck file cannot hold back the record. The
+  /// document stays `dirty`, and its outbox row stays queued, until every
+  /// attachment is on the server too.
+  ///
+  /// Every document in the queue is sent before any deferred attachment is.
+  ///
+  /// The attachments still go FIRST, as when this is false, where sending them
+  /// later could not work:
+  /// - an outstanding attachment is in a mandatory field, so the server would
+  ///   refuse the document without it;
+  /// - the document is about to be submitted or cancelled, after which its
+  ///   fields can no longer be updated.
+  final bool sendDocumentsBeforeAttachments;
+
   /// Optional. Invoked once at the end of every [runOnce] (in the `finally`,
   /// after the rerun loop completes). Used to flush the per-drain error-log
   /// collector. Best-effort: exceptions are swallowed so a flush failure can
@@ -166,6 +185,7 @@ class PushEngine {
     DependenciesForRowFn? dependencyScanner,
     this.writeQueueResolver,
     this.payloadTransformer,
+    this.sendDocumentsBeforeAttachments = false,
     this.onDrainComplete,
     this.attachmentBackoff = kDefaultSyncBackoff,
     this.networkBackoff = kDefaultSyncBackoff,
@@ -249,8 +269,18 @@ class PushEngine {
          )
       ''');
 
-    final pending = await outboxDao.findByState(OutboxState.pending);
+    var pending = await outboxDao.findByState(OutboxState.pending);
     if (pending.isEmpty) return;
+
+    // Documents first: rows that only carry attachments wait for a pass with
+    // nothing else in it, so a large upload never occupies the pool while
+    // documents are queued. Every document row leaves `pending` when it is
+    // processed, so that pass always comes.
+    final attachmentsOnly = await _attachmentsOnlyRowIds(pending);
+    if (attachmentsOnly.isNotEmpty && attachmentsOnly.length < pending.length) {
+      pending = pending.where((r) => !attachmentsOnly.contains(r.id)).toList();
+      _rerunRequested = true;
+    }
 
     // Precompute real dependencies by scanning each pending row's
     // `docs__<doctype>` mirror (+ children) for `<field>__is_local=1`
@@ -272,6 +302,51 @@ class PushEngine {
     for (final tier in tiers) {
       await Future.wait(_dispatchUnits(tier).map((u) => pool.submit<void>(u)));
     }
+  }
+
+  /// Ids of the [pending] rows whose document the server already has, and which
+  /// only carry its attachments ([kSyncOpAttachments]).
+  ///
+  /// Leaves out a row whose document has another operation queued: those must
+  /// run in queue order, or a SUBMIT could overtake the attachments.
+  Future<Set<int>> _attachmentsOnlyRowIds(List<OutboxRow> pending) async {
+    final rowsPerDoc = <(String, String), int>{};
+    for (final r in pending) {
+      rowsPerDoc.update(
+        (r.doctype, r.mobileUuid),
+        (n) => n + 1,
+        ifAbsent: () => 1,
+      );
+    }
+    final uuidsByDoctype = <String, List<String>>{};
+    for (final r in pending) {
+      if (r.operation != OutboxOperation.update) continue;
+      if (rowsPerDoc[(r.doctype, r.mobileUuid)]! > 1) continue;
+      (uuidsByDoctype[r.doctype] ??= []).add(r.mobileUuid);
+    }
+    final marked = <(String, String)>{};
+    for (final entry in uuidsByDoctype.entries) {
+      final table = await metaDao.tableNameFor(entry.key);
+      // Chunked: older Android SQLite allows 999 bound values per statement.
+      for (var i = 0; i < entry.value.length; i += 500) {
+        final chunk = entry.value.skip(i).take(500).toList();
+        final rows = await db.query(
+          table,
+          columns: ['mobile_uuid'],
+          where:
+              'sync_op = ? AND mobile_uuid IN '
+              '(${List.filled(chunk.length, '?').join(', ')})',
+          whereArgs: [kSyncOpAttachments, ...chunk],
+        );
+        for (final r in rows) {
+          marked.add((entry.key, r['mobile_uuid'] as String));
+        }
+      }
+    }
+    return {
+      for (final r in pending)
+        if (marked.contains((r.doctype, r.mobileUuid))) r.id,
+    };
   }
 
   /// `created_at ASC, id ASC` — the order [OutboxDao.findByState] reads the
@@ -373,8 +448,14 @@ class PushEngine {
   Future<void> _process(OutboxRow row, {bool mergeAttempted = false}) async {
     await outboxDao.markInFlight(row.id);
     try {
-      final response = await _dispatchOnce(row);
-      await _writeBack(row, response);
+      final sent = await _dispatchOnce(row);
+      final requeued = await _writeBack(
+        row,
+        sent.response,
+        attachmentsDeferred: sent.attachmentsDeferred,
+      );
+      // The attachments go in the next pass, after every queued document.
+      if (requeued) _rerunRequested = true;
     } on TimestampMismatchError catch (e) {
       // `mergeAttempted` breaks the merge-retry recursion: the slim
       // outbox no longer carries `retry_count`, so a counter-based guard
@@ -463,7 +544,11 @@ class PushEngine {
   /// Frappe (UPDATE via `check_if_latest`; SUBMIT/CANCEL via
   /// "already submitted/cancelled" errors; DELETE 404 ≈ already gone) and
   /// don't trigger any of these branches.
-  Future<Map<String, dynamic>> _dispatchOnce(OutboxRow row) async {
+  ///
+  /// `attachmentsDeferred` is true when the document was sent without its
+  /// outstanding attachments ([sendDocumentsBeforeAttachments]).
+  Future<({Map<String, dynamic> response, bool attachmentsDeferred})>
+  _dispatchOnce(OutboxRow row) async {
     final meta = await metaResolver(row.doctype);
     // L1/L2/L3 selection — caches per-session per-doctype + emits
     // init warning on first L3 doctype lacking mobile_uuid.
@@ -482,17 +567,180 @@ class PushEngine {
           ? null
           : (dt) => _writeQueues.putIfAbsent(dt, () => writeQueueResolver!(dt)),
     );
-    // Push gate: throws BlockedByUpstream unless every attachment is `done`.
-    // Runs BEFORE PayloadAssembler.assemble below so the writeback has already
-    // replaced each marker in `docs__` by the time the payload is built.
-    await attachments.resolveForTopParent(row.mobileUuid);
-    // Built from ALL rows, so a marker left by an interrupted writeback still
-    // resolves rather than reaching the wire.
-    final uploaded = await attachments.resolutionMapFor(row.mobileUuid);
-
     final childMetas = await _childMetasFor(meta);
     final parentTable = await metaDao.tableNameFor(row.doctype);
 
+    if (sendDocumentsBeforeAttachments &&
+        await _canDeferAttachments(row, meta, childMetas, parentTable)) {
+      final serverName = await _beginAttempt(row, parentTable);
+      final payload = await _buildPayload(
+        row,
+        meta: meta,
+        parentTable: parentTable,
+        childMetas: childMetas,
+        uploaded: await attachments.resolutionMapFor(row.mobileUuid),
+        dropUnresolved: true,
+      );
+      // A transformer can submit on push. A submitted document cannot take its
+      // attachments later, so fall through and send them first.
+      if (int.tryParse('${payload['docstatus'] ?? 0}') == 0) {
+        return (
+          response: await _sendPayload(row, payload, serverName, decision),
+          attachmentsDeferred: true,
+        );
+      }
+    }
+
+    // Push gate: throws BlockedByUpstream unless every attachment is `done`.
+    // Runs BEFORE the payload is assembled so the writeback has already
+    // replaced each marker in `docs__` by the time the payload is built.
+    await attachments.resolveForTopParent(row.mobileUuid);
+    final serverName = await _beginAttempt(row, parentTable);
+    var payload = await _buildPayload(
+      row,
+      meta: meta,
+      parentTable: parentTable,
+      childMetas: childMetas,
+      // Built from ALL rows, so a marker left by an interrupted writeback still
+      // resolves rather than reaching the wire.
+      uploaded: await attachments.resolutionMapFor(row.mobileUuid),
+      // A delete sends only the name. Deleting the document also dropped its
+      // queued attachments, so a leftover marker has nothing to resolve to.
+      dropUnresolved: row.operation == OutboxOperation.delete,
+    );
+    if (payloadTransformer == null &&
+        row.operation == OutboxOperation.update &&
+        await _syncOpOf(row, parentTable) == kSyncOpAttachments) {
+      payload = await _attachmentFieldsOf(row, payload, childMetas);
+    }
+    return (
+      response: await _sendPayload(row, payload, serverName, decision),
+      attachmentsDeferred: false,
+    );
+  }
+
+  Future<String?> _syncOpOf(OutboxRow row, String parentTable) async {
+    final rows = await db.query(
+      parentTable,
+      columns: ['sync_op'],
+      where: 'mobile_uuid = ?',
+      whereArgs: [row.mobileUuid],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first['sync_op'] as String?;
+  }
+
+  /// Whether [row]'s document can go to the server before its attachments.
+  /// See [sendDocumentsBeforeAttachments] for the rules.
+  Future<bool> _canDeferAttachments(
+    OutboxRow row,
+    DocTypeMeta meta,
+    Map<String, ChildInfo> childMetas,
+    String parentTable,
+  ) async {
+    if (row.operation != OutboxOperation.insert &&
+        row.operation != OutboxOperation.update) {
+      return false;
+    }
+    final outstanding = (await attachmentDao.findUnresolvedForTopParent(
+      row.mobileUuid,
+    )).where((a) => a.serverFileUrl == null);
+    if (outstanding.isEmpty) return false;
+    // Already sent; this row is here for the attachments.
+    if (await _syncOpOf(row, parentTable) == kSyncOpAttachments) return false;
+
+    for (final a in outstanding) {
+      final owner = a.parentUuid == row.mobileUuid
+          ? meta
+          : childMetas.values
+                .where((c) => c.doctype == a.parentDoctype)
+                .firstOrNull
+                ?.meta;
+      final field = owner?.fields
+          .where((f) => f.fieldname == a.parentFieldname)
+          .firstOrNull;
+      // An unknown field could be mandatory, so it is treated as if it were.
+      if (field == null || field.reqd) return false;
+    }
+
+    final queued = await outboxDao.findByMobileUuid(
+      doctype: row.doctype,
+      mobileUuid: row.mobileUuid,
+    );
+    return !queued.any(
+      (r) =>
+          r.state != OutboxState.done &&
+          (r.operation == OutboxOperation.submit ||
+              r.operation == OutboxOperation.cancel),
+    );
+  }
+
+  /// Reduces [payload] to what an attachments-only push has to say.
+  ///
+  /// The server has had the document since an earlier pass, possibly days ago,
+  /// and someone may have edited it there. Re-sending every child table would
+  /// overwrite those edits, because child rows are not merged
+  /// ([ThreeWayMerge]). A table that holds an attachment still goes in full.
+  Future<Map<String, Object?>> _attachmentFieldsOf(
+    OutboxRow row,
+    Map<String, Object?> payload,
+    Map<String, ChildInfo> childMetas,
+  ) async {
+    final keep = <String>{'doctype', 'mobile_uuid', 'modified'};
+    for (final a in await attachmentDao.findAllForTopParent(row.mobileUuid)) {
+      if (a.parentUuid == row.mobileUuid) {
+        keep.add(a.parentFieldname);
+      } else {
+        keep.addAll(
+          childMetas.entries
+              .where((e) => e.value.doctype == a.parentDoctype)
+              .map((e) => e.key),
+        );
+      }
+    }
+    return {
+      for (final e in payload.entries)
+        if (keep.contains(e.key)) e.key: e.value,
+    };
+  }
+
+  Future<Map<String, Object?>> _buildPayload(
+    OutboxRow row, {
+    required DocTypeMeta meta,
+    required String parentTable,
+    required Map<String, ChildInfo> childMetas,
+    required Map<int, AttachmentUploadResult> uploaded,
+    bool dropUnresolved = false,
+  }) async {
+    var payload = await PayloadAssembler.assemble(
+      db: db,
+      row: row,
+      parentMeta: meta,
+      parentTable: parentTable,
+      childMetasByFieldname: childMetas,
+      resolveServerName: resolveServerName,
+    );
+    payload = AttachmentPipeline.inlinePayload(
+      payload,
+      resolved: uploaded,
+      dropUnresolved: dropUnresolved,
+    );
+
+    final transformer = payloadTransformer;
+    if (transformer != null) {
+      try {
+        payload = transformer(row.doctype, payload, meta);
+      } catch (e, st) {
+        sdkLog('PushEngine._buildPayload: payloadTransformer threw — $e\n$st');
+        // Fall through with un-transformed payload — never block the push.
+      }
+    }
+    return payload;
+  }
+
+  /// Counts the attempt and returns the document's `server_name` (null only
+  /// for an INSERT). Runs before the payload is built.
+  Future<String?> _beginAttempt(OutboxRow row, String parentTable) async {
     // Read the per-doc snapshot — it's the canonical source of truth for
     // server_name and retry counters. The slim outbox no longer carries
     // these; they live on `docs__<doctype>` (retirement Phase 1).
@@ -541,26 +789,16 @@ class PushEngine {
       whereArgs: [row.mobileUuid],
     );
 
-    var payload = await PayloadAssembler.assemble(
-      db: db,
-      row: row,
-      parentMeta: meta,
-      parentTable: parentTable,
-      childMetasByFieldname: childMetas,
-      resolveServerName: resolveServerName,
-    );
-    payload = AttachmentPipeline.inlinePayload(payload, resolved: uploaded);
+    return docServerName;
+  }
 
-    final transformer = payloadTransformer;
-    if (transformer != null) {
-      try {
-        payload = transformer(row.doctype, payload, meta);
-      } catch (e, st) {
-        sdkLog('PushEngine._dispatchOnce: payloadTransformer threw — $e\n$st');
-        // Fall through with un-transformed payload — never block the push.
-      }
-    }
-
+  /// Sends [payload] for [row], retrying transient failures.
+  Future<Map<String, dynamic>> _sendPayload(
+    OutboxRow row,
+    Map<String, Object?> payload,
+    String? docServerName,
+    IdempotencyDecision decision,
+  ) async {
     final method = _methodFor(row.operation);
     final isInsert = row.operation == OutboxOperation.insert;
 
@@ -633,7 +871,12 @@ class PushEngine {
     throw err;
   }
 
-  Future<void> _writeBack(OutboxRow row, Map<String, dynamic> response) async {
+  /// Returns true when the row was re-queued to carry its attachments.
+  Future<bool> _writeBack(
+    OutboxRow row,
+    Map<String, dynamic> response, {
+    required bool attachmentsDeferred,
+  }) async {
     final meta = await metaResolver(row.doctype);
     final childMetas = await _childMetasFor(meta);
     final childTablesByFieldname = <String, String>{};
@@ -648,24 +891,25 @@ class PushEngine {
         row.doctype,
         () => writeQueueResolver!(row.doctype),
       );
-      await wq.submit<void>((txn) async {
-        await ResponseWriteback.applyInTxn(
+      return wq.submit<bool>(
+        (txn) => ResponseWriteback.applyInTxn(
           txn: txn,
           row: row,
           parentTable: parentTable,
           childTablesByFieldname: childTablesByFieldname,
           response: response,
-        );
-      });
-    } else {
-      await ResponseWriteback.apply(
-        db: db,
-        row: row,
-        parentTable: parentTable,
-        childTablesByFieldname: childTablesByFieldname,
-        response: response,
+          attachmentsDeferredFor: attachmentsDeferred ? meta : null,
+        ),
       );
     }
+    return ResponseWriteback.apply(
+      db: db,
+      row: row,
+      parentTable: parentTable,
+      childTablesByFieldname: childTablesByFieldname,
+      response: response,
+      attachmentsDeferredFor: attachmentsDeferred ? meta : null,
+    );
   }
 
   Future<void> _autoMergeAndRetry(

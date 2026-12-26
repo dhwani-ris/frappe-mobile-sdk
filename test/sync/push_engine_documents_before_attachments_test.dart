@@ -1,0 +1,436 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:frappe_mobile_sdk/src/concurrency/concurrency_pool.dart';
+import 'package:frappe_mobile_sdk/src/concurrency/write_queue.dart';
+import 'package:frappe_mobile_sdk/src/database/app_database.dart';
+import 'package:frappe_mobile_sdk/src/database/daos/outbox_dao.dart';
+import 'package:frappe_mobile_sdk/src/database/daos/pending_attachment_dao.dart';
+import 'package:frappe_mobile_sdk/src/models/doc_field.dart';
+import 'package:frappe_mobile_sdk/src/models/doc_type_meta.dart';
+import 'package:frappe_mobile_sdk/src/services/local_writer.dart';
+import 'package:frappe_mobile_sdk/src/services/offline_repository.dart';
+import 'package:frappe_mobile_sdk/src/sync/idempotency_strategy.dart';
+import 'package:frappe_mobile_sdk/src/sync/push_engine.dart';
+import 'package:frappe_mobile_sdk/src/sync/push_error.dart';
+import 'package:frappe_mobile_sdk/src/sync/sync_state_notifier.dart';
+import 'package:frappe_mobile_sdk/src/utils/media_store.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+/// `PushEngine.sendDocumentsBeforeAttachments`: a slow or stuck file must not
+/// hold back the record it belongs to, and the record must not count as synced
+/// until the file has arrived. Saves go through the real
+/// [OfflineRepository.saveDocument], so markers, queue rows and merge bases are
+/// the ones an app produces.
+void main() {
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+  });
+
+  late AppDatabase appDb;
+  late Database db;
+  late OfflineRepository repo;
+  late Directory tmp;
+  late _Server server;
+  late bool photoMandatory;
+
+  DocTypeMeta visitMeta() => DocTypeMeta(
+    name: 'Visit',
+    fields: [
+      DocField(fieldname: 'title', fieldtype: 'Data', label: 'Title'),
+      DocField(fieldname: 'status', fieldtype: 'Data', label: 'Status'),
+      DocField(
+        fieldname: 'photo',
+        fieldtype: 'Attach Image',
+        label: 'Photo',
+        reqd: photoMandatory,
+      ),
+      DocField(
+        fieldname: 'people',
+        fieldtype: 'Table',
+        label: 'People',
+        options: 'Visit Person',
+      ),
+      DocField(
+        fieldname: 'papers',
+        fieldtype: 'Table',
+        label: 'Papers',
+        options: 'Visit Paper',
+      ),
+    ],
+  );
+  final childMetas = {
+    'Visit Person': DocTypeMeta(
+      name: 'Visit Person',
+      isTable: true,
+      fields: [DocField(fieldname: 'person', fieldtype: 'Data', label: 'P')],
+    ),
+    'Visit Paper': DocTypeMeta(
+      name: 'Visit Paper',
+      isTable: true,
+      fields: [
+        DocField(fieldname: 'label', fieldtype: 'Data', label: 'L'),
+        DocField(fieldname: 'scan', fieldtype: 'Attach', label: 'Scan'),
+      ],
+    ),
+  };
+  DocTypeMeta metaOf(String dt) => childMetas[dt] ?? visitMeta();
+
+  Future<void> provision() async {
+    for (final dt in ['Visit', ...childMetas.keys]) {
+      await db.insert('doctype_meta', {
+        'doctype': dt,
+        'metaJson': jsonEncode(metaOf(dt).toJson()),
+        'isMobileForm': dt == 'Visit' ? 1 : 0,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    }
+    repo = OfflineRepository(
+      appDb,
+      localWriter: LocalWriter(db, (dt) async => metaOf(dt)),
+      metaFetcher: (dt) async => metaOf(dt),
+    );
+    await repo.ensureSchemaForClosure(
+      metas: {
+        for (final dt in ['Visit', ...childMetas.keys]) dt: metaOf(dt),
+      },
+      childDoctypes: childMetas.keys.toSet(),
+    );
+  }
+
+  setUp(() async {
+    appDb = await AppDatabase.inMemoryDatabase();
+    db = appDb.rawDatabase;
+    tmp = await Directory.systemTemp.createTemp('docs_first');
+    MediaStore.overrideRootForTest(tmp.path);
+    server = _Server();
+    photoMandatory = false;
+    await provision();
+  });
+
+  tearDown(() async {
+    await appDb.close();
+    MediaStore.overrideRootForTest(null);
+    if (await tmp.exists()) await tmp.delete(recursive: true);
+  });
+
+  PushEngine engine({
+    bool documentsFirst = true,
+    PayloadTransformerFn? transformer,
+    int maxConcurrent = 1,
+    bool writeQueue = false,
+  }) => PushEngine(
+    db: db,
+    outboxDao: OutboxDao(db),
+    attachmentDao: PendingAttachmentDao(db),
+    metaDao: appDb.doctypeMetaDao,
+    pool: ConcurrencyPool(maxConcurrent: maxConcurrent),
+    notifier: SyncStateNotifier(),
+    idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: true),
+    metaResolver: (dt) async => metaOf(dt),
+    childMetaResolver: (dt) async => metaOf(dt),
+    send: server.send,
+    serverFetcher: (_, name) async => {...server.docs[name]!},
+    resolveServerName: (_, _) async => null,
+    attachmentUploader: server.upload,
+    payloadTransformer: transformer,
+    writeQueueResolver: writeQueue
+        ? (dt) => WriteQueue(db: db, doctype: dt)
+        : null,
+    sendDocumentsBeforeAttachments: documentsFirst,
+    attachmentBackoff: const [Duration.zero],
+    networkBackoff: const [Duration.zero],
+  );
+
+  String file(String name) =>
+      (File('${tmp.path}/$name')..writeAsStringSync(name)).path;
+
+  Future<void> save(String uuid, Map<String, dynamic> data) =>
+      repo.saveDocument(doctype: 'Visit', data: {'mobile_uuid': uuid, ...data});
+
+  Future<Map<String, Object?>> local(String uuid) async => (await db.query(
+    'docs__visit',
+    where: 'mobile_uuid = ?',
+    whereArgs: [uuid],
+  )).single;
+
+  Future<List<Map<String, Object?>>> outbox() => db.query('outbox');
+
+  Future<void> retryAll() => db.update('outbox', {'state': 'pending'});
+
+  test('off by default: attachments still go first', () async {
+    await save('v1', {'title': 'A', 'photo': file('a.jpg')});
+    await engine(documentsFirst: false).runOnce();
+    expect(server.log, ['upload a.jpg', 'POST A']);
+    expect(server.sent.single['photo'], '/files/a.jpg');
+  });
+
+  for (final writeQueue in [false, true]) {
+    test('every document goes before any attachment '
+        '(write queue: $writeQueue)', () async {
+      await save('v1', {'title': 'A', 'photo': file('a.jpg')});
+      await save('v2', {'title': 'B', 'photo': file('b.jpg')});
+      await save('v3', {'title': 'C'});
+      await engine(writeQueue: writeQueue).runOnce();
+
+      expect(server.log, [
+        'POST A',
+        'POST B',
+        'POST C',
+        'upload a.jpg',
+        'PUT V-1',
+        'upload b.jpg',
+        'PUT V-2',
+      ]);
+      expect(server.sent.toString(), isNot(contains('pending:')));
+      expect(server.docs['V-1']!['photo'], '/files/a.jpg');
+      expect((await local('v1'))['photo'], '/files/a.jpg');
+      expect((await local('v1'))['sync_status'], 'synced');
+      expect(await outbox(), isEmpty);
+    });
+  }
+
+  test('a stuck attachment leaves the document on the server, '
+      'and not synced on the device', () async {
+    server.uploadFails = true;
+    await save('v1', {'title': 'A', 'photo': file('a.jpg')});
+    await save('v2', {'title': 'B'});
+    await engine().runOnce();
+
+    expect(server.docs.keys, ['V-1', 'V-2']);
+    expect(server.sent.first.containsKey('photo'), isFalse);
+    expect((await local('v1'))['sync_status'], 'dirty');
+    expect((await local('v2'))['sync_status'], 'synced');
+    final row = (await outbox()).single;
+    expect(row['state'], 'blocked');
+    expect(row['error_message'], contains('a.jpg'));
+    expect((await repo.getDirtyDocuments()).map((d) => d.localId), ['v1']);
+
+    // Retrying sends the attachment only; the document is not created again.
+    server.uploadFails = false;
+    server.log.clear();
+    await retryAll();
+    await engine().runOnce();
+    expect(server.log, ['upload a.jpg', 'PUT V-1']);
+    expect((await local('v1'))['sync_status'], 'synced');
+  });
+
+  test('an edit is not held back by an attachment that is stuck', () async {
+    server.uploadFails = true;
+    await save('v1', {'title': 'A', 'photo': file('a.jpg')});
+    await engine().runOnce();
+    final row = await local('v1');
+    await save('v1', {'title': 'A2', 'photo': row['photo']});
+    await engine().runOnce();
+
+    expect(server.docs['V-1']!['title'], 'A2');
+    expect((await local('v1'))['sync_status'], 'dirty');
+    expect((await outbox()).single['state'], 'blocked');
+  });
+
+  test(
+    'edits made on the server while an attachment waited are kept',
+    () async {
+      server.uploadFails = true;
+      await save('v1', {
+        'title': 'A',
+        'status': 'Open',
+        'photo': file('a.jpg'),
+        'people': [
+          {'person': 'one'},
+        ],
+      });
+      await engine().runOnce();
+      server.edit('V-1', {
+        'status': 'Approved',
+        'people': [
+          {'person': 'one, corrected'},
+        ],
+      });
+
+      server.uploadFails = false;
+      await retryAll();
+      await engine().runOnce();
+
+      final doc = server.docs['V-1']!;
+      expect(doc['photo'], '/files/a.jpg');
+      expect(doc['status'], 'Approved');
+      expect((doc['people'] as List).single['person'], 'one, corrected');
+      expect((await local('v1'))['status'], 'Approved');
+      expect(await outbox(), isEmpty);
+    },
+  );
+
+  test('an attachment in a child row follows its document', () async {
+    await save('v1', {
+      'title': 'A',
+      'papers': [
+        {'label': 'x', 'scan': file('x.pdf')},
+        {'label': 'y'},
+      ],
+    });
+    await engine().runOnce();
+
+    expect(server.log, ['POST A', 'upload x.pdf', 'PUT V-1']);
+    expect(server.sent.toString(), isNot(contains('pending:')));
+    final first = (server.sent.first['papers'] as List).first as Map;
+    expect(first['label'], 'x');
+    expect(first.containsKey('scan'), isFalse);
+    final papers = server.docs['V-1']!['papers'] as List;
+    expect(papers.map((p) => (p as Map)['label']), ['x', 'y']);
+    expect((papers.first as Map)['scan'], '/files/x.pdf');
+  });
+
+  test('replacing a photo keeps the old one on the server until the new one '
+      'has uploaded', () async {
+    await save('v1', {'title': 'A', 'photo': file('a.jpg')});
+    await engine().runOnce();
+    server.uploadFails = true;
+    await save('v1', {'title': 'A2', 'photo': file('b.jpg')});
+    await engine().runOnce();
+    expect(server.docs['V-1']!['title'], 'A2');
+    expect(server.docs['V-1']!['photo'], '/files/a.jpg');
+
+    server.uploadFails = false;
+    await retryAll();
+    await engine().runOnce();
+    expect(server.docs['V-1']!['photo'], '/files/b.jpg');
+  });
+
+  test(
+    'the app closing after the document was accepted loses nothing',
+    () async {
+      await save('v1', {'title': 'A', 'photo': file('a.jpg')});
+      server.uploadFails = true;
+      await engine().runOnce();
+      // As left by a process killed during the upload.
+      await db.update('outbox', {'state': 'in_flight'});
+      await db.update('pending_attachments', {'state': 'uploading'});
+
+      server.uploadFails = false;
+      server.log.clear();
+      await engine().runOnce();
+      expect(server.log, ['upload a.jpg', 'PUT V-1']);
+      expect(await outbox(), isEmpty);
+    },
+  );
+
+  for (final documentsFirst in [false, true]) {
+    test('a document deleted while its attachment waits is deleted on the '
+        'server (documents first: $documentsFirst)', () async {
+      await save('v1', {'title': 'A'});
+      await engine(documentsFirst: documentsFirst).runOnce();
+      server.uploadFails = true;
+      await save('v1', {'title': 'A', 'photo': file('a.jpg')});
+      await engine(documentsFirst: documentsFirst).runOnce();
+      await repo.deleteDocument(doctype: 'Visit', mobileUuid: 'v1');
+      await engine(documentsFirst: documentsFirst).runOnce();
+      expect(server.docs, isEmpty);
+      expect(await outbox(), isEmpty);
+    });
+  }
+
+  test(
+    'an edit saved while the document is in flight keeps its attachment',
+    () async {
+      await save('v1', {'title': 'A', 'photo': file('a.jpg')});
+      await engine().runOnce();
+      server.onSend = () async {
+        server.onSend = null;
+        final row = await local('v1');
+        await save('v1', {'title': 'A3', 'photo': row['photo']});
+      };
+      await save('v1', {'title': 'A2', 'photo': file('b.jpg')});
+      await engine().runOnce();
+      await engine().runOnce();
+      expect(server.docs['V-1']!['title'], 'A3');
+      expect(server.docs['V-1']!['photo'], '/files/b.jpg');
+      expect(await outbox(), isEmpty);
+      expect((await local('v1'))['sync_status'], 'synced');
+    },
+  );
+
+  group('attachments still go first when', () {
+    test('the attachment is mandatory', () async {
+      photoMandatory = true;
+      await provision();
+      await save('v1', {'title': 'A', 'photo': file('a.jpg')});
+      await engine().runOnce();
+      expect(server.log, ['upload a.jpg', 'POST A']);
+    });
+
+    test('the document is about to be submitted', () async {
+      await save('v1', {'title': 'A', 'photo': file('a.jpg'), 'docstatus': 1});
+      await engine().runOnce();
+      expect(server.log, ['upload a.jpg', 'POST A', 'SUBMIT V-1']);
+    });
+
+    test('a payload transformer submits it', () async {
+      await save('v1', {'title': 'A', 'photo': file('a.jpg')});
+      await engine(transformer: (_, p, _) => {...p, 'docstatus': 1}).runOnce();
+      expect(server.log, ['upload a.jpg', 'POST A']);
+    });
+  });
+}
+
+/// The parts of Frappe that matter here: names, `modified` checks, partial
+/// updates, and child tables that are replaced as a whole when sent.
+class _Server {
+  final docs = <String, Map<String, dynamic>>{};
+  final sent = <Map<String, Object?>>[];
+  final log = <String>[];
+  bool uploadFails = false;
+  Future<void> Function()? onSend;
+  int _names = 0;
+  int _clock = 0;
+
+  String _now() =>
+      '2026-01-01 10:00:${(++_clock).toString().padLeft(2, '0')}.000000';
+
+  void edit(String name, Map<String, dynamic> values) =>
+      docs[name]!.addAll({...values, 'modified': _now()});
+
+  Future<Map<String, dynamic>> send(
+    String method,
+    Map<String, Object?> payload,
+    String? name,
+  ) async {
+    await onSend?.call();
+    if (method == 'POST') {
+      log.add('POST ${payload['title']}');
+      sent.add(payload);
+      final id = 'V-${++_names}';
+      docs[id] = {...payload, 'name': id, 'modified': _now()};
+      return {...docs[id]!};
+    }
+    log.add('$method $name');
+    if (method == 'DELETE') {
+      docs.remove(name);
+      return const {};
+    }
+    final doc = docs[name]!;
+    if (method == 'PUT') {
+      sent.add(payload);
+      if (payload['modified'] != doc['modified']) {
+        throw TimestampMismatchError();
+      }
+      doc.addAll({...payload, 'modified': _now()});
+    } else {
+      doc.addAll({'docstatus': 1, 'modified': _now()});
+    }
+    return {...doc};
+  }
+
+  Future<Map<String, dynamic>> upload(
+    File file, {
+    String? doctype,
+    String? docname,
+    String? fileName,
+    bool isPrivate = true,
+  }) async {
+    log.add('upload $fileName');
+    if (uploadFails) throw NetworkError(message: 'connection dropped');
+    return {'name': fileName, 'file_url': '/files/$fileName'};
+  }
+}

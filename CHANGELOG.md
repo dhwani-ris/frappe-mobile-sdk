@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `confirmLogout(context, sdk)`: the same guarded question for apps with their own logout button. `FrappeSDK.logout()` still wipes without asking, so call this first.
 - `FrappeSDK.unsyncedWork()`: documents per doctype and attachments that exist only on the device, including attachments that failed or were refused.
 - `showLogoutGuardDialog` and `showForceLogoutConfirm` take an optional `attachmentCount`. `showForceLogoutConfirm` accepts `perDoctypeCounts: null` when the counts could not be read.
+- **`FrappeSDK(sendDocumentsBeforeAttachments: true)`** sends each document without waiting for its attachments, so a slow or stuck file no longer holds back the record. Every queued document goes first, then the attachments. The document stays unsynced on the device until all of its attachments are on the server. Off by default. See "Sending documents first" in `doc/OFFLINE_FIRST.md` for when attachments still go first.
 
 ### Changed
 
@@ -33,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The doc comments of `readCappedMediaBody` and `FormScreenStyle` are back on their own declarations; one had been left above `mediaFetchRequest`. No code change.
 - **`MobileHomeScreen` no longer discards unsynced work after one "Are you sure?".** Its Logout wiped every table and every staged attachment without checking for unsynced records. It now counts them first, offers "Sync now", and asks the user to type LOGOUT before discarding any. With nothing unsynced, the question is the same as before.
 - **A failed local read no longer shows "All documents synced".** `OfflineRepository.getDirtyDocuments()` returned an empty list when the database could not be read, and `SyncStatusScreen` showed a green tick for it. The screen now says that the records could not be read and offers "Try again". On `MobileHomeScreen`, a doctype that could not be counted shows an error in place of "all synced" or "No records yet".
+- **A document deleted while one of its attachments was still queued is now deleted on the server.** The delete failed every time with "Unresolved attachment marker", so the document stayed on the server.
 
 ## [2.0.0-beta.5] - 2026-10-24
 
