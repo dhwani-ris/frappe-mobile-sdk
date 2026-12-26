@@ -161,6 +161,31 @@ void main() {
       });
     }
 
+    testWidgets('submitted on this device, the save got no reply: read-only, '
+        'it may have been accepted', (tester) async {
+      await tester.runAsync(() async {
+        final outbox = OutboxDao(appDb.rawDatabase);
+        Future<int> queue(OutboxOperation op) => outbox.insertPending(
+          doctype: 'Task',
+          mobileUuid: 'task-local-1',
+          operation: op,
+        );
+        await outbox.markFailed(
+          await queue(OutboxOperation.update),
+          errorCode: ErrorCode.TIMEOUT,
+          errorMessage: 'no reply',
+        );
+        await outbox.markBlocked(
+          await queue(OutboxOperation.submit),
+          reason: 'waits',
+        );
+        await tester.pumpWidget(host(document: _doc(1)));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      });
+      await settle(tester);
+      expect(subjectEnabled(tester), isFalse);
+    });
+
     testWidgets(
       'cancelled (2) is read-only',
       (tester) async {
