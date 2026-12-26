@@ -1,5 +1,6 @@
 import 'package:sqflite/sqflite.dart';
 import '../../models/outbox_row.dart';
+import '../../models/pending_attachment.dart';
 
 /// Outcome of [OutboxDao.recordSave]. Lets the caller decide whether the
 /// docs__ row should be tombstoned (`enqueued`) or hard-deleted
@@ -249,6 +250,33 @@ class OutboxDao {
       orderBy: 'created_at ASC, id ASC',
     );
     return rows.map(OutboxRow.fromMap).toList();
+  }
+
+  /// Queues again the rows whose problem may have gone by itself:
+  /// - `failed` because the server could not be reached or was busy;
+  /// - `blocked` behind another record, or behind a file that did not upload.
+  ///   One whose file the server refused stays: it needs another file.
+  ///
+  /// A refused record stays where it is. Sent again unchanged, it would be
+  /// refused again.
+  Future<void> requeueRetryable() async {
+    await _db.rawUpdate(
+      '''
+      UPDATE outbox SET state = ?
+       WHERE (state = ? AND error_code IN (?, ?))
+          OR (state = ? AND NOT EXISTS (
+                SELECT 1 FROM pending_attachments a
+                 WHERE a.top_parent_uuid = outbox.mobile_uuid AND a.state = ?))
+      ''',
+      [
+        OutboxState.pending.wireName,
+        OutboxState.failed.wireName,
+        ErrorCode.NETWORK.wireName,
+        ErrorCode.TIMEOUT.wireName,
+        OutboxState.blocked.wireName,
+        AttachmentState.rejected.wireName,
+      ],
+    );
   }
 
   Future<void> markInFlight(int id) async {

@@ -33,17 +33,19 @@ const int kMaxRememberedAttempts = 512;
 ///   nothing about whether this document was written. The behaviour is correct
 ///   either way, because what follows is a lookup by `mobile_uuid`: it finds
 ///   the twin and resolves, or finds nothing and rethrows after one fast-fail
-///   round trip. Only the claim needed narrowing. Frappe
-///   raises `DuplicateEntryError` / `UniqueValidationError` with
-///   `http_status_code = 409`, which on a doctype where `mobile_uuid` carries
-///   its unique index is MariaDB rejecting the twin: an EARLIER attempt created
-///   the document. Reachable whenever the pre-flight did not run or lost — the
+///   round trip. Only the claim needed narrowing. Frappe raises
+///   `DuplicateEntryError` with 409 when the NAME is taken, which is the twin on
+///   a doctype named by `mobile_uuid`: an EARLIER attempt created the document.
+///   Reachable whenever the pre-flight did not run or lost — the
 ///   first attempt after an app restart (the attempted set is in-memory), an
 ///   eviction past [kMaxRememberedAttempts], or a race the single-flight cannot
 ///   see. Classifying it as "nothing was created" showed the operator a failure
 ///   for a record that saved, which they answer the only way they can: by
 ///   retrying. That is the exact failure this guard exists to end, arriving
 ///   through the one response that states the answer outright.
+/// * **417 `UniqueValidationError` is ambiguous for the same reason.** It is what
+///   Frappe raises when any other unique column clashes, `mobile_uuid` among
+///   them, so on a doctype named another way this is the twin's answer.
 /// * **Every other 4xx is NOT ambiguous.** 400 / 403 / 417 are the server
 ///   positively refusing the write; nothing was created, and a corrected
 ///   resubmit should proceed rather than pay for a lookup that finds nothing.
@@ -61,6 +63,10 @@ bool isAmbiguousCreateFailure(Object error) {
     if (code == null) return true;
     // 409: the server is telling us the document already exists.
     if (code == 409) return true;
+    if (error is ValidationException &&
+        error.errors?['exc_type'] == 'UniqueValidationError') {
+      return true;
+    }
     return code >= 500;
   }
   // An error type this layer does not model at all. It cannot be shown to be a

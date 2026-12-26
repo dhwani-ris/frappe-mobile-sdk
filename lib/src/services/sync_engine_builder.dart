@@ -196,6 +196,37 @@ Future<Map<String, dynamic>> dispatchHttpSend(
   }
 }
 
+/// Asks the server for the document an earlier create may have made (L3
+/// idempotency probe). Null when there is none, or the doctype cannot be asked,
+/// for example because it has no `mobile_uuid` field.
+///
+/// Throws [NetworkError] when the server did not answer. That is not "none":
+/// creating the document then could make a second one.
+Future<Map<String, dynamic>?> lookupByMobileUuid(
+  FrappeClient client,
+  String doctype,
+  String mobileUuid,
+) async {
+  try {
+    final list = await client.doctype.list(
+      doctype,
+      filters: [
+        ['mobile_uuid', '=', mobileUuid],
+      ],
+      limitPageLength: 1,
+    );
+    final first = list.isEmpty ? null : list.first;
+    return first is Map ? Map<String, dynamic>.from(first) : null;
+  } catch (e, st) {
+    sdkLog('lookupByMobileUuid($doctype/$mobileUuid) failed — $e\n$st');
+    if (e is NetworkException ||
+        e is FrappeException && isGatewayStatus(e.statusCode)) {
+      throw NetworkError(message: '$e');
+    }
+    return null;
+  }
+}
+
 /// Bundle of the engines + façade that `FrappeSDK` stashes after wiring.
 class SyncEnginePack {
   final SyncStateNotifier notifier;
@@ -299,34 +330,6 @@ class SyncEngineBuilder {
       String serverName,
     ) => client.doctype.getByName(doctype, serverName);
 
-    // ----- serverLookupByUuid (L3 idempotency probe) -----
-    Future<Map<String, dynamic>?> serverLookupByUuid(
-      String doctype,
-      String mobileUuid,
-    ) async {
-      try {
-        final list = await client.doctype.list(
-          doctype,
-          filters: [
-            ['mobile_uuid', '=', mobileUuid],
-          ],
-          limitPageLength: 1,
-        );
-        if (list.isEmpty) return null;
-        final first = list.first;
-        if (first is Map) {
-          return Map<String, dynamic>.from(first);
-        }
-        return null;
-      } catch (e, st) {
-        sdkLog(
-          'SyncEngineBuilder.serverLookupByUuid: lookup failed for '
-          '$doctype/$mobileUuid — $e\n$st',
-        );
-        return null;
-      }
-    }
-
     // ----- attachment uploader -----
     Future<Map<String, dynamic>> attachmentUploader(
       File file, {
@@ -376,7 +379,8 @@ class SyncEngineBuilder {
       childMetaResolver: metaResolver,
       send: send,
       serverFetcher: serverFetcher,
-      serverLookupByUuid: serverLookupByUuid,
+      serverLookupByUuid: (doctype, uuid) =>
+          lookupByMobileUuid(client, doctype, uuid),
       resolveServerName: resolveServerName,
       attachmentUploader: attachmentUploader,
       writeQueueResolver: writeQueueResolver,

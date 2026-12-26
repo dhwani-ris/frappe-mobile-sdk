@@ -6,7 +6,9 @@ import 'package:frappe_mobile_sdk/src/models/doc_field.dart';
 import 'package:frappe_mobile_sdk/src/models/doc_type_meta.dart';
 import 'package:frappe_mobile_sdk/src/models/outbox_row.dart';
 import 'package:frappe_mobile_sdk/src/services/sync_engine_builder.dart';
+import 'package:frappe_mobile_sdk/src/sync/push_error.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 class _RecordingClient extends http.BaseClient {
@@ -81,6 +83,46 @@ void main() {
         'exc_type': 'PermissionError',
       });
       expect(isDeadlockApiException(e), isFalse);
+    });
+  });
+
+  group('looking a record up by its mobile_uuid', () {
+    Future<Map<String, dynamic>?> lookUp(MockClientHandler answer) =>
+        lookupByMobileUuid(
+          FrappeClient('http://localhost', httpClient: MockClient(answer)),
+          'Customer',
+          'u1',
+        );
+    http.Response json(int status, String body) => http.Response(
+      body,
+      status,
+      headers: const {'content-type': 'application/json'},
+    );
+
+    test('found', () async {
+      final found = await lookUp(
+        (_) async => json(200, '{"message":[{"name":"C-1"}]}'),
+      );
+      expect(found?['name'], 'C-1');
+    });
+
+    test('not there, or the doctype has no such field', () async {
+      expect(await lookUp((_) async => json(200, '{"message":[]}')), isNull);
+      expect(
+        await lookUp((_) async => json(417, '{"exc_type":"ValidationError"}')),
+        isNull,
+      );
+    });
+
+    test('an unreachable or restarting server is not an answer', () async {
+      await expectLater(
+        lookUp((_) async => throw http.ClientException('refused')),
+        throwsA(isA<NetworkError>()),
+      );
+      await expectLater(
+        lookUp((_) async => http.Response('<html>', 503)),
+        throwsA(isA<NetworkError>()),
+      );
     });
   });
 

@@ -702,6 +702,18 @@ class OfflineRepository {
         parentMeta: parentMeta,
         childMetasByDoctype: childMetasByDoctype,
       );
+      // The write above replaces the row. Keep the record of an earlier create
+      // attempt: it may have reached the server, and the next push has to ask
+      // before it creates the document again.
+      final attempts = existing?['sync_attempts'] as int? ?? 0;
+      if (op == OutboxOperation.insert && attempts > 0) {
+        await txn.update(
+          tableName,
+          <String, Object?>{'sync_attempts': attempts},
+          where: 'mobile_uuid = ?',
+          whereArgs: [mobileUuid],
+        );
+      }
 
       await OutboxDao(
         txn,

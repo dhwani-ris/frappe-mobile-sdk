@@ -30,10 +30,10 @@ The outbox is a SQLite table (`outbox`) that tracks every write operation owed t
 | `pending` | `pending` | Queued, awaiting dispatch by `PushEngine._drainOnce` |
 | `in_flight` | `in_flight` | Dispatched to the worker pool, awaiting HTTP response |
 | `done` | _(row deleted)_ | Push succeeded; row is hard-deleted (not stored as `done`) |
-| `failed` | `failed` | Transient error (network, timeout, 5xx). Auto-retried on next drain |
+| `failed` | `failed` | The push did not go through. Retried by the next `runOnce` when the server could not be reached or was busy (`NETWORK`, `TIMEOUT`); otherwise waits for a re-save or `retryAll` |
 | `paused` | `paused` | Terminal server rejection — validation error, mandatory field missing, permission denied, or link constraint. **Never auto-retried**; requires a corrected re-save to resume |
 | `conflict` | `conflict` | Server `modified` timestamp is strictly after local `modified` — indicates concurrent edit from another client |
-| `blocked` | `blocked` | A dependency (parent document) has not yet synced; push must wait |
+| `blocked` | `blocked` | Waits for another record to sync, or for a file to upload. Retried by the next `runOnce`, unless the server refused the file |
 
 ### Paused vs Failed
 
@@ -41,11 +41,11 @@ The outbox is a SQLite table (`outbox`) that tracks every write operation owed t
 
 | | `failed` | `paused` |
 |--|---------|---------|
-| Cause | Network error, timeout, 5xx | Server rejected the payload (4xx business logic) |
-| Auto-retried | Yes (next drain) | No |
+| Cause | Network error, timeout, gateway error (429, 502, 503, 504), or an error the SDK does not recognise | Server rejected the payload (4xx business logic) |
+| Auto-retried | `NETWORK` and `TIMEOUT` only (next `runOnce`) | No |
 | Appears in errors screen | Yes | Yes (since commit `22b9314`) |
 | Included in `retryAll()` | Yes | **No** — re-queuing an unchanged payload would re-fail |
-| Resume path | Automatic on next drain | User re-saves with corrected data → `recordSave` collapses it back to `pending` |
+| Resume path | Automatic for `NETWORK` and `TIMEOUT`; `retryAll` or a re-save for the rest | User re-saves with corrected data → `recordSave` collapses it back to `pending` |
 
 ---
 
@@ -61,7 +61,7 @@ Successful server response. `markDone(id, serverName: ...)` hard-deletes the row
 
 ### `in_flight` → `failed`
 
-Transient error. `markFailed(id, errorCode: ..., errorMessage: ...)` writes the state. The row re-enters the drain on the next `syncNow` or `retryAll`.
+`markFailed(id, errorCode: ..., errorMessage: ...)` writes the state. At the start of each `runOnce`, `requeueRetryable()` sets `NETWORK` and `TIMEOUT` rows back to `pending`. It does so once per run, so a server that is down is not asked again and again. Any other `failed` row waits for `retryAll` or a re-save.
 
 ### `in_flight` → `paused`
 
@@ -73,7 +73,7 @@ Pull-apply detected a concurrent edit: the server's `modified` timestamp is stri
 
 ### `in_flight` → `blocked`
 
-A Link field referencing a parent document that has not yet synced. `markBlocked(id, reason: ...)` writes the state. The drain retries blocked rows when their dependencies clear.
+A Link field refers to a record that has not synced yet, or a file did not upload. `markBlocked(id, reason: ...)` writes the state. `requeueRetryable()` sets the row back to `pending` at the start of the next `runOnce`, unless the document has a file the server refused (`pending_attachments.state = 'rejected'`): that needs another file.
 
 ### Any → `pending` (re-save collapse)
 

@@ -391,6 +391,38 @@ void _h2Tests() {
     expect(server.lookups, ['u-409']);
   });
 
+  // What Frappe really answers when `mobile_uuid` has its unique index: the
+  // clash is on a column, not on the name, so it is a validation error.
+  ValidationException notUnique() => ValidationException(
+    'Mobile UUID must be unique',
+    {'exc_type': 'UniqueValidationError'},
+  );
+
+  test('a 417 for a unique value resolves to the existing document '
+      '(#169)', () async {
+    server.stored['u-417'] = {'name': 'DOC-EARLIER', 'mobile_uuid': 'u-417'};
+    server.failNextWith = notUnique();
+
+    final doc = await CreateIdempotencyGuard(
+      findByMobileUuid: server.find,
+    ).run(doctype: 'PT', data: {'mobile_uuid': 'u-417'}, create: server.create);
+
+    expect(doc['name'], 'DOC-EARLIER');
+  });
+
+  test('a 417 for another unique field is still an error', () async {
+    server.failNextWith = notUnique();
+
+    await expectLater(
+      CreateIdempotencyGuard(findByMobileUuid: server.find).run(
+        doctype: 'PT',
+        data: {'mobile_uuid': 'u-new', 'code': 'taken'},
+        create: server.create,
+      ),
+      throwsA(isA<ValidationException>()),
+    );
+  });
+
   test(
     'a 409 whose document cannot be found still surfaces the error',
     () async {

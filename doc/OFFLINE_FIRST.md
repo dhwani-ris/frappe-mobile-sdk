@@ -138,7 +138,8 @@ await ctrl.cancelInitialSync();
 // Retry a single failed row
 await ctrl.retry(outboxId);
 
-// Retry all failed / blocked / conflict rows (sorted by priority)
+// Retry all failed / blocked / conflict rows (sorted by priority).
+// Rows that failed on the connection are retried by every push anyway.
 await ctrl.retryAll();
 await ctrl.retryAll(filterDoctypes: ['Customer']);
 
@@ -342,7 +343,8 @@ Relink is durable: the match key is `file_url`, with no time window between uplo
 
 | State | What happened | What to do |
 |---|---|---|
-| `pending_attachments.state='failed'` | Upload exhausted retries (default 2s/5s/10s × 3) | Outbox row is `blocked` — user reattaches; SDK clears the failed row and re-queues. |
+| `pending_attachments.state='failed'` | Upload exhausted retries (default 2s/5s/10s × 3) | Outbox row is `blocked`. The next push tries the upload again. |
+| `pending_attachments.state='rejected'` | The server refused the file (too large, no permission) | Outbox row stays `blocked`. The user attaches another file; the SDK clears the refused one and re-queues. |
 | File uploaded but parent push permanently fails | Outbox row stuck in `failed` / `blocked` | File row stays orphan with all `attached_to_*` NULL. Frappe's existing `cleanup_unattached_files` cron reaps it on its retention schedule. |
 | `mobile_control` not installed | Child-row Attach fields don't get linked | Files for parent Attach fields still link via Frappe stock; child-row files stay orphan. Install `frappe-mobile-control` (see [SETUP](SETUP.md)) to enable the child-row relink hook. |
 

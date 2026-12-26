@@ -212,6 +212,9 @@ class PushEngine {
     _running = true;
     notifier.value = notifier.value.copyWith(isPushing: true);
     try {
+      // Once per run, not per pass: a row that fails again now waits for the
+      // next trigger.
+      await outboxDao.requeueRetryable();
       do {
         _rerunRequested = false;
         await _drainOnce();
@@ -440,14 +443,21 @@ class PushEngine {
   /// error), so the chain continues — a failed UPDATE must not strand the
   /// DELETE queued behind it.
   Future<void> _processChain(List<OutboxRow> chain) async {
-    for (final r in chain) {
-      await _process(r);
+    for (final (i, r) in chain.indexed) {
+      // An earlier row of the chain may have changed this one: a second INSERT
+      // for a document that now exists has become an UPDATE.
+      final row = i == 0 ? r : await outboxDao.findById(r.id);
+      if (row != null) await _process(row);
     }
   }
 
   Future<void> _process(OutboxRow row, {bool mergeAttempted = false}) async {
     await outboxDao.markInFlight(row.id);
     try {
+      if (row.operation == OutboxOperation.insert &&
+          await _adoptEarlierCreate(row)) {
+        return;
+      }
       final sent = await _dispatchOnce(row);
       final requeued = await _writeBack(
         row,
@@ -525,6 +535,77 @@ class PushEngine {
         errorMessage: '$e',
       );
     }
+  }
+
+  /// Handles a create that was sent before and is on the server although no
+  /// reply came: a timeout, or an app closed in the middle. Returns false when
+  /// it was never sent or the server does not have it, so it must be sent.
+  ///
+  /// Sending it again would make a second document, or on a doctype with a
+  /// unique `mobile_uuid` be refused with a validation error and parked.
+  ///
+  /// The server holds what was sent then. If the user has edited the document
+  /// since, the edit goes out as an UPDATE, merged like any other conflict.
+  Future<bool> _adoptEarlierCreate(OutboxRow row) async {
+    final lookup = serverLookupByUuid;
+    if (lookup == null) return false;
+    final parentTable = await metaDao.tableNameFor(row.doctype);
+    final docs = await db.query(
+      parentTable,
+      columns: ['sync_attempts', 'push_base_payload'],
+      where: 'mobile_uuid = ?',
+      whereArgs: [row.mobileUuid],
+      limit: 1,
+    );
+    if (docs.isEmpty || (docs.first['sync_attempts'] as int? ?? 0) == 0) {
+      return false;
+    }
+    final serverName = (await lookup(row.doctype, row.mobileUuid))?['name'];
+    if (serverName is! String || serverName.isEmpty) return false;
+
+    final Map<String, dynamic> existing;
+    try {
+      existing = await serverFetcher(row.doctype, serverName);
+    } catch (e) {
+      // It exists, so it must not be created again. Try later.
+      throw NetworkError(message: 'Could not read $serverName: $e');
+    }
+
+    final base = docs.first['push_base_payload'] as String?;
+    if (base == null || base.isEmpty) {
+      final requeued = await _writeBack(
+        row,
+        existing,
+        // Re-queues only when a file is still waiting.
+        attachmentsDeferred: true,
+      );
+      if (requeued) _rerunRequested = true;
+      return true;
+    }
+
+    await db.transaction((txn) async {
+      await txn.update(
+        parentTable,
+        <String, Object?>{
+          'server_name': serverName,
+          'sync_op': OutboxOperation.update.wireName,
+        },
+        where: 'mobile_uuid = ?',
+        whereArgs: [row.mobileUuid],
+      );
+      await txn.update(
+        'outbox',
+        <String, Object?>{'operation': OutboxOperation.update.wireName},
+        where: 'id = ?',
+        whereArgs: [row.id],
+      );
+    });
+    await _autoMergeAndRetry(
+      row,
+      TimestampMismatchError(serverModified: existing['modified']?.toString()),
+      fresh: existing,
+    );
+    return true;
   }
 
   /// Builds payload and dispatches a single attempt with network-retry.
@@ -808,20 +889,28 @@ class PushEngine {
       // only when the previous failure was network-class. If the server
       // already has a row keyed on mobile_uuid the prior POST committed —
       // adopt that response and stop retrying.
-      if (isInsert &&
-          attempt > 0 &&
-          decision.level == IdempotencyLevel.preRetryGetCheck &&
-          serverLookupByUuid != null &&
-          (lastTransient is NetworkError || lastTransient is TimeoutError)) {
-        final existing = await serverLookupByUuid!(row.doctype, row.mobileUuid);
-        if (existing != null) return existing;
-      }
-
       try {
+        if (isInsert &&
+            attempt > 0 &&
+            decision.level == IdempotencyLevel.preRetryGetCheck &&
+            serverLookupByUuid != null &&
+            (lastTransient is NetworkError || lastTransient is TimeoutError)) {
+          final existing = await serverLookupByUuid!(
+            row.doctype,
+            row.mobileUuid,
+          );
+          if (existing != null) return existing;
+        }
         return await send(method, payload, docServerName);
       } on DuplicateEntryError catch (e) {
         if (!isInsert) rethrow;
         return await _resolveDuplicate(row, decision, e);
+      } on ServerRejection catch (e) {
+        // Someone else deleted it first: nothing left to do.
+        if (row.operation == OutboxOperation.delete && e.isMissingDocument) {
+          return const <String, dynamic>{};
+        }
+        rethrow;
       } on NetworkError catch (e) {
         lastTransient = e;
       } on TimeoutError catch (e) {
@@ -914,8 +1003,9 @@ class PushEngine {
 
   Future<void> _autoMergeAndRetry(
     OutboxRow row,
-    TimestampMismatchError err,
-  ) async {
+    TimestampMismatchError err, {
+    Map<String, dynamic>? fresh,
+  }) async {
     final parentTable = await metaDao.tableNameFor(row.doctype);
     final currentRows = await db.query(
       parentTable,
@@ -955,12 +1045,13 @@ class PushEngine {
       );
       return;
     }
-    final fresh = await serverFetcher(row.doctype, docServerName);
+    fresh ??= await serverFetcher(row.doctype, docServerName);
+    final theirs = fresh;
     final base = Map<String, Object?>.from(jsonDecode(basePayload) as Map);
     final merged = ThreeWayMerge.mergeFields(
       base: base,
       ours: Map<String, Object?>.from(currentRow),
-      theirs: Map<String, Object?>.from(fresh),
+      theirs: Map<String, Object?>.from(theirs),
     );
 
     // Persist merged values + the server's modified into the local row.
@@ -976,7 +1067,7 @@ class PushEngine {
         mergedForUpdate[entry.key] = entry.value;
       }
     }
-    mergedForUpdate['modified'] = fresh['modified'];
+    mergedForUpdate['modified'] = theirs['modified'];
     mergedForUpdate['mobile_uuid'] = row.mobileUuid;
 
     // Slim outbox no longer carries `retry_count` or `payload`; the
@@ -1009,7 +1100,7 @@ class PushEngine {
         where: 'mobile_uuid = ?',
         whereArgs: [row.mobileUuid],
       );
-      await _forgetDeletedChildNames(txn, row.mobileUuid, childMetas, fresh);
+      await _forgetDeletedChildNames(txn, row.mobileUuid, childMetas, theirs);
       await txn.update(
         'outbox',
         outboxUpdate,

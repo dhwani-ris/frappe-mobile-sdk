@@ -143,6 +143,27 @@ class ResponseWriteback {
         ).findUnresolvedForTopParent(row.mobileUuid)).isNotEmpty;
     final hasMore = more.isNotEmpty || requeueForAttachments;
 
+    // Saved again while its create was on the way: that save saw no server name
+    // and queued a second INSERT. The document exists now, so it is an UPDATE.
+    // As an INSERT it would be answered with the existing document and the edit
+    // would be dropped.
+    final promoted =
+        row.operation == OutboxOperation.insert &&
+        await txn.update(
+              'outbox',
+              <String, Object?>{'operation': OutboxOperation.update.wireName},
+              where:
+                  'doctype = ? AND mobile_uuid = ? AND id != ? '
+                  'AND operation = ?',
+              whereArgs: [
+                row.doctype,
+                row.mobileUuid,
+                row.id,
+                OutboxOperation.insert.wireName,
+              ],
+            ) >
+            0;
+
     // Frappe assigns `owner` / `creation` on insert and `modified_by` on every
     // save, and the push response is the first place a client legitimately
     // learns the AUTHORITATIVE values for a doc it just created.
@@ -194,6 +215,15 @@ class ResponseWriteback {
         if (!hasMore) 'sync_error': null,
         if (!hasMore) 'error_code': null,
         if (!hasMore) 'push_base_payload': null,
+        if (more.isNotEmpty)
+          'push_base_payload': await _baseAfterPush(
+            txn,
+            row.mobileUuid,
+            parentTable,
+            childTablesByFieldname.keys,
+            response,
+          ),
+        if (promoted) 'sync_op': OutboxOperation.update.wireName,
         'sync_attempts': 0,
         ...auditValues,
       },
@@ -298,5 +328,43 @@ class ResponseWriteback {
     // row outright instead of marking it `done`.
     await txn.delete('outbox', where: 'id = ?', whereArgs: [row.id]);
     return false;
+  }
+
+  /// The merge base for the edit still queued behind this push: the stored one,
+  /// brought up to what the server has just confirmed.
+  ///
+  /// With the old base, a value the user changed and then changed back while
+  /// the push ran would look unchanged, and the server would keep it.
+  static Future<String?> _baseAfterPush(
+    Transaction txn,
+    String mobileUuid,
+    String parentTable,
+    Iterable<String> tableFields,
+    Map<String, dynamic> response,
+  ) async {
+    final rows = await txn.query(
+      parentTable,
+      where: 'mobile_uuid = ?',
+      whereArgs: [mobileUuid],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final stored = rows.first['push_base_payload'] as String?;
+    if (stored == null || stored.isEmpty) return stored;
+    final base = Map<String, Object?>.from(jsonDecode(stored) as Map);
+    for (final key in response.keys) {
+      if (tableFields.contains(key)) {
+        final list = response[key];
+        if (list is List && list.isEmpty) {
+          base[key] = const <Object?>[];
+        } else {
+          base.remove(key);
+        }
+      } else if (rows.first.containsKey(key) &&
+          !systemSyncMetadataColumnNames.contains(key)) {
+        base[key] = response[key];
+      }
+    }
+    return jsonEncode(base);
   }
 }
