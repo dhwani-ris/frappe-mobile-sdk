@@ -42,6 +42,34 @@ void main() {
       expect(result['mobile_uuid'], 'NEW');
     });
 
+    test('keeps the values the row form did not submit (#166)', () {
+      final result = preserveChildIdentity(
+        {'mobile_uuid': 'C1', 'label': 'old', 'hidden_code': 'H-7', 'idx': 2},
+        {'label': ''},
+      );
+
+      expect(result['hidden_code'], 'H-7');
+      expect(result['idx'], 2);
+      expect(result['label'], '', reason: 'the user cleared this one');
+    });
+
+    test('a local-link flag stays only while its link is unchanged', () {
+      const original = {
+        'customer': 'uuid-1',
+        'customer__is_local': 1,
+        'item': 'uuid-2',
+        'item__is_local': 1,
+      };
+
+      final result = preserveChildIdentity(original, {
+        'customer': 'CUST-9',
+        'item': 'uuid-2',
+      });
+
+      expect(result.containsKey('customer__is_local'), isFalse);
+      expect(result['item__is_local'], 1);
+    });
+
     test('new row (no original identity) stays clean', () {
       final original = <String, dynamic>{};
       final submitted = {'label': 'brand new'};

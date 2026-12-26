@@ -4,23 +4,35 @@ import '../../../models/doc_field.dart';
 import '../../../models/doc_type_meta.dart';
 import '../../../services/mobile_creation_capture.dart';
 import '../../../utils/mobile_creation_stamp.dart';
+import '../form_builder.dart' show FrappeFormBuilder;
 import '../pending_field_work.dart' show FieldWorkWaitScope;
 import '../screen_helpers.dart';
 import 'child_table_cells.dart';
 
-/// Preserves the identity/system columns a child form does not render (e.g.
-/// `mobile_uuid`, `name`) from the pre-edit [original] row onto the
-/// [submitted] row. The child row's `FormController` seeds `_rawValues` only
-/// for docfields, so `buildSubmitData` drops `mobile_uuid`; without this, a
-/// re-saved edited child row gets a fresh local PK and its queued attachment
-/// row is orphaned. A value already present in [submitted] wins (never
-/// overwritten).
+/// Lays the [submitted] values over the pre-edit [original] row, so everything
+/// the row form did not submit stays as it was.
+///
+/// That is the row's identity (`mobile_uuid`, `name`): without it a re-saved
+/// row gets a fresh local key and its queued attachment is orphaned. It is also
+/// every field the form left out because it is hidden, by `hidden` or by
+/// `depends_on`: the server stores the row it is sent, so those values would be
+/// cleared. Desk and the parent form keep them too.
+///
+/// A submitted value always wins, blanks included, except a blank identity.
 Map<String, dynamic> preserveChildIdentity(
   Map<String, dynamic> original,
   Map<String, dynamic> submitted,
 ) {
   const identityKeys = ['mobile_uuid', 'name'];
-  final out = Map<String, dynamic>.from(submitted);
+  const localFlag = '__is_local';
+  final out = <String, dynamic>{...original, ...submitted};
+  for (final k in original.keys) {
+    // The flag describes the link's old value. Kept next to a new one, it
+    // would make the push wait for a record that does not exist.
+    if (!k.endsWith(localFlag) || submitted.containsKey(k)) continue;
+    final link = k.substring(0, k.length - localFlag.length);
+    if (out[link] != original[link]) out.remove(k);
+  }
   for (final k in identityKeys) {
     if (out[k] == null && original[k] != null) out[k] = original[k];
   }
@@ -449,9 +461,6 @@ class ChildTableField extends StatelessWidget {
             : (data) {
                 Navigator.pop(ctx);
                 final newList = List<dynamic>.from(listValue);
-                // Carry the row's local identity (mobile_uuid / name) across the
-                // edit — the child form does not render those columns and would
-                // otherwise drop them, orphaning any queued attachment row.
                 newList[index] = _withDoctype(
                   preserveChildIdentity(rowData, data),
                 );
@@ -521,6 +530,32 @@ class _ChildTableSheetState extends State<_ChildTableSheet> {
     final maxHeight = mq.size.height * 0.85;
     final available = mq.size.height - bottomInset;
     final height = available < maxHeight ? available : maxHeight;
+    final form = widget.formBuilder(
+      widget.childMeta,
+      widget.initialData,
+      (data) => widget.onSubmit(data),
+      registerSubmit: widget.isReadOnly
+          ? null
+          : (fn) {
+              final wasUnregistered = _submitFn == null;
+              _submitFn = fn;
+              // Rebuild ONLY on the unregistered -> registered transition,
+              // which is the single moment the action button has to flip from
+              // disabled to enabled.
+              //
+              // Rebuilding on every registration is an unbounded frame loop:
+              // the host calls registerSubmit from inside its own build, so
+              // setState re-enters formBuilder, which registers again, which
+              // schedules another setState. The sheet never settles —
+              // pumpAndSettle hangs in tests and the render loop never idles
+              // on device.
+              if (!wasUnregistered) return;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) setState(() {});
+              });
+            },
+      readOnly: widget.isReadOnly,
+    );
     return Padding(
       // Lift the sheet above the keyboard (viewInsets grows with it).
       padding: EdgeInsets.only(bottom: bottomInset),
@@ -574,37 +609,16 @@ class _ChildTableSheetState extends State<_ChildTableSheet> {
               // edits vanish with nothing saying they were never kept.
               // AbsorbPointer makes the subtree inert regardless, the same
               // way `LocationRequiredBarrier` does in this release.
+              //
+              // It also stops scrolling and opening a file, so it is left off
+              // for the SDK's own form, which does honour `readOnly`.
               child: AbsorbPointer(
-                absorbing: widget.isReadOnly,
+                absorbing:
+                    widget.isReadOnly &&
+                    !(form is FrappeFormBuilder && form.readOnly),
                 child: FieldWorkWaitScope(
                   waiting: _waitingForFieldWork,
-                  child: widget.formBuilder(
-                    widget.childMeta,
-                    widget.initialData,
-                    (data) => widget.onSubmit(data),
-                    registerSubmit: widget.isReadOnly
-                        ? null
-                        : (fn) {
-                            final wasUnregistered = _submitFn == null;
-                            _submitFn = fn;
-                            // Rebuild ONLY on the unregistered -> registered
-                            // transition, which is the single moment the action
-                            // button has to flip from disabled to enabled.
-                            //
-                            // Rebuilding on every registration is an unbounded
-                            // frame loop: the host calls registerSubmit from
-                            // inside its own build, so setState re-enters
-                            // formBuilder, which registers again, which schedules
-                            // another setState. The sheet never settles —
-                            // pumpAndSettle hangs in tests and the render loop
-                            // never idles on device.
-                            if (!wasUnregistered) return;
-                            WidgetsBinding.instance.addPostFrameCallback((_) {
-                              if (mounted) setState(() {});
-                            });
-                          },
-                    readOnly: widget.isReadOnly,
-                  ),
+                  child: form,
                 ),
               ),
             ),
