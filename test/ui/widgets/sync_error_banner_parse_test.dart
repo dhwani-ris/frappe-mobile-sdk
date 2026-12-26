@@ -160,6 +160,26 @@ void main() {
     expect(t.headline, 'Dependency CUST-1 not yet pushed');
   });
 
+  test(
+    'blocked: the headline is the reason, without the names for the log',
+    () {
+      String headline(String message) => humanizeOutboxError(
+        _row(state: OutboxState.blocked, errorMessage: message),
+      ).headline;
+      expect(
+        headline(
+          'BlockedByUpstream field=photo target=File/a b.jpg '
+          '— a b.jpg (photo) — too large',
+        ),
+        'a b.jpg (photo) — too large',
+      );
+      expect(
+        headline('BlockedByUpstream field=customer target=Customer/7f3e'),
+        'Waiting for a related record to sync',
+      );
+    },
+  );
+
   test('conflict + non-empty raw uses the server line', () {
     final t = humanizeOutboxError(
       _row(

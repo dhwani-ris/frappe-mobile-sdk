@@ -237,6 +237,43 @@ void main() {
     },
   );
 
+  test('resolveConflict pullAndOverwriteLocal: a submit waiting behind the '
+      'discarded edit is dropped, another document\'s is not', () async {
+    final id = await outbox.insertPending(
+      doctype: 'Customer',
+      mobileUuid: 'u-conflict',
+      operation: OutboxOperation.update,
+    );
+    await outbox.markConflict(id, errorMessage: 'mismatch');
+    for (final uuid in ['u-conflict', 'u-other']) {
+      final submitId = await outbox.insertPending(
+        doctype: 'Customer',
+        mobileUuid: uuid,
+        operation: OutboxOperation.submit,
+      );
+      await outbox.markBlocked(submitId, reason: 'waits for the edit');
+    }
+
+    final ctrl = SyncController(
+      outboxDao: outbox,
+      notifier: SyncStateNotifier(),
+      runPull: () async => <String>{},
+      runPullForDoctypes: (_) async {},
+      runPush: () async {},
+      fetchSingleDoc: noopFetch,
+      applySingleDoc: noopApply,
+      resolveServerName: (dt, uuid) async => 'CUST-1',
+    );
+    await ctrl.resolveConflict(
+      outboxId: id,
+      action: ConflictAction.pullAndOverwriteLocal,
+    );
+
+    final left = await outbox.findByState(OutboxState.blocked);
+    expect([for (final r in left) r.mobileUuid], ['u-other']);
+    expect(await db.query('outbox'), hasLength(1));
+  });
+
   test(
     'resolveConflict pullAndOverwriteLocal: fetch failure leaves row in conflict',
     () async {
@@ -443,6 +480,41 @@ void main() {
     final errs = await ctrl.pendingErrors();
     expect(errs.length, 3);
     expect(errs.map((r) => r.id).toSet(), {idF, idC, idB});
+  });
+
+  test('pendingErrors lists the refused save before the submit that waits for '
+      'it', () async {
+    final refused = await outbox.insertPending(
+      doctype: 'X',
+      mobileUuid: 'u',
+      operation: OutboxOperation.update,
+    );
+    await outbox.markPaused(
+      refused,
+      errorCode: ErrorCode.VALIDATION,
+      errorMessage: 'Title is wrong',
+    );
+    final waiting = await outbox.insertPending(
+      doctype: 'X',
+      mobileUuid: 'u',
+      operation: OutboxOperation.submit,
+    );
+    await outbox.markBlocked(waiting, reason: 'waits for the save');
+
+    final ctrl = SyncController(
+      outboxDao: outbox,
+      notifier: SyncStateNotifier(),
+      runPull: () async => <String>{},
+      runPullForDoctypes: (_) async {},
+      runPush: () async {},
+      fetchSingleDoc: noopFetch,
+      applySingleDoc: noopApply,
+    );
+    // The document list shows the first one.
+    expect(
+      [for (final r in await ctrl.pendingErrors()) r.id],
+      [refused, waiting],
+    );
   });
 
   test(

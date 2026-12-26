@@ -441,7 +441,8 @@ class PushEngine {
   /// Runs one dispatch unit's rows strictly in sequence. A row that fails is
   /// already recorded by [_process] (it never rethrows for a classified push
   /// error), so the chain continues — a failed UPDATE must not strand the
-  /// DELETE queued behind it.
+  /// DELETE queued behind it. A SUBMIT or CANCEL behind it does wait
+  /// ([_requireSaveSentBefore]).
   Future<void> _processChain(List<OutboxRow> chain) async {
     for (final (i, r) in chain.indexed) {
       // An earlier row of the chain may have changed this one: a second INSERT
@@ -454,6 +455,7 @@ class PushEngine {
   Future<void> _process(OutboxRow row, {bool mergeAttempted = false}) async {
     await outboxDao.markInFlight(row.id);
     try {
+      await _requireSaveSentBefore(row);
       if (row.operation == OutboxOperation.insert &&
           await _adoptEarlierCreate(row)) {
         return;
@@ -535,6 +537,36 @@ class PushEngine {
         errorMessage: '$e',
       );
     }
+  }
+
+  /// Blocks a SUBMIT or CANCEL while an earlier save of the same document has
+  /// not reached the server.
+  ///
+  /// Both send only the document's name, so the server would submit the copy it
+  /// has, and then refuse the user's edit and its attachments for good.
+  Future<void> _requireSaveSentBefore(OutboxRow row) async {
+    if (row.operation != OutboxOperation.submit &&
+        row.operation != OutboxOperation.cancel) {
+      return;
+    }
+    final queued = await outboxDao.findByMobileUuid(
+      doctype: row.doctype,
+      mobileUuid: row.mobileUuid,
+    );
+    final waiting = queued.any(
+      (r) =>
+          (r.operation == OutboxOperation.insert ||
+              r.operation == OutboxOperation.update) &&
+          r.state != OutboxState.done &&
+          _byQueueOrder(r, row) < 0,
+    );
+    if (!waiting) return;
+    throw BlockedByUpstream(
+      field: 'docstatus',
+      targetDoctype: row.doctype,
+      targetUuid: row.mobileUuid,
+      reason: 'the last changes to this document have not reached the server',
+    );
   }
 
   /// Handles a create that was sent before and is on the server although no

@@ -542,7 +542,17 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
       {};
 
   /// True if document is submitted (docstatus == 1). Form is read-only when submitted.
+  ///
+  /// Not while the submit is still held on this device, or was refused: the
+  /// server has a draft, and the user has to be able to correct it.
   bool get _isSubmitted {
+    if (_syncErrorRows.any(
+      (r) =>
+          r.operation == OutboxOperation.submit &&
+          (r.state == OutboxState.blocked || r.state == OutboxState.paused),
+    )) {
+      return false;
+    }
     final d = _currentDocData['docstatus'];
     if (d == null) return false;
     if (d == 1) return true;

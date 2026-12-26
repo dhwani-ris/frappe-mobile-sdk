@@ -9,6 +9,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frappe_mobile_sdk/frappe_mobile_sdk.dart';
+import 'package:frappe_mobile_sdk/src/database/daos/outbox_dao.dart';
 import 'package:frappe_mobile_sdk/src/services/local_writer.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -123,6 +124,42 @@ void main() {
       await settle(tester);
       expect(subjectEnabled(tester), isFalse);
     });
+
+    for (final (state, editable) in [
+      (OutboxState.blocked, true),
+      (OutboxState.paused, true),
+      // It may have reached the server.
+      (OutboxState.failed, false),
+    ]) {
+      testWidgets('submitted on this device only, submit ${state.name}: '
+          '${editable ? 'editable' : 'read-only'}', (tester) async {
+        await tester.runAsync(() async {
+          final outbox = OutboxDao(appDb.rawDatabase);
+          final id = await outbox.insertPending(
+            doctype: 'Task',
+            mobileUuid: 'task-local-1',
+            operation: OutboxOperation.submit,
+          );
+          await switch (state) {
+            OutboxState.blocked => outbox.markBlocked(id, reason: 'waits'),
+            OutboxState.paused => outbox.markPaused(
+              id,
+              errorCode: ErrorCode.VALIDATION,
+              errorMessage: 'refused',
+            ),
+            _ => outbox.markFailed(
+              id,
+              errorCode: ErrorCode.TIMEOUT,
+              errorMessage: 'no reply',
+            ),
+          };
+          await tester.pumpWidget(host(document: _doc(1)));
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+        });
+        await settle(tester);
+        expect(subjectEnabled(tester), editable);
+      });
+    }
 
     testWidgets(
       'cancelled (2) is read-only',

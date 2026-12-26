@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:frappe_mobile_sdk/src/api/exceptions.dart';
 import 'package:frappe_mobile_sdk/src/concurrency/concurrency_pool.dart';
 import 'package:frappe_mobile_sdk/src/concurrency/write_queue.dart';
 import 'package:frappe_mobile_sdk/src/database/app_database.dart';
@@ -351,6 +352,45 @@ void main() {
     },
   );
 
+  for (final documentsFirst in [false, true]) {
+    test('a submit waits for an attachment that did not upload '
+        '(documents first: $documentsFirst)', () async {
+      await save('v1', {'title': 'A'});
+      await engine(documentsFirst: documentsFirst).runOnce();
+      server.log.clear();
+      // One dropped upload; the next one works.
+      server.uploadDrops = 1;
+      await save('v1', {'title': 'A', 'photo': file('a.jpg'), 'docstatus': 1});
+      await engine(documentsFirst: documentsFirst).runOnce();
+      expect(server.log, ['upload a.jpg']);
+
+      await engine(documentsFirst: documentsFirst).runOnce();
+      expect(server.log.where((l) => l == 'SUBMIT V-1'), hasLength(1));
+      expect(server.log.last, 'SUBMIT V-1');
+      expect(server.docs['V-1']!['photo'], '/files/a.jpg');
+      expect(await outbox(), isEmpty);
+    });
+  }
+
+  test('a submit waits for an attachment the server refused, and goes once '
+      'after the user removes it', () async {
+    await save('v1', {'title': 'A'});
+    await engine().runOnce();
+    server.log.clear();
+    server.refuses.add('a.jpg');
+    await save('v1', {'title': 'B', 'photo': file('a.jpg'), 'docstatus': 1});
+    await engine().runOnce();
+    await engine().runOnce();
+    expect(server.log, ['upload a.jpg']);
+
+    await save('v1', {'title': 'B', 'photo': null, 'docstatus': 1});
+    await engine().runOnce();
+    expect(server.log.last, 'SUBMIT V-1');
+    expect(server.log.where((l) => l == 'SUBMIT V-1'), hasLength(1));
+    expect(server.docs['V-1']!['title'], 'B');
+    expect(await outbox(), isEmpty);
+  });
+
   group('attachments still go first when', () {
     test('the attachment is mandatory', () async {
       photoMandatory = true;
@@ -381,6 +421,10 @@ class _Server {
   final sent = <Map<String, Object?>>[];
   final log = <String>[];
   bool uploadFails = false;
+  int uploadDrops = 0;
+
+  /// Names of the files the server will not take.
+  final refuses = <String>{};
   Future<void> Function()? onSend;
   int _names = 0;
   int _clock = 0;
@@ -430,7 +474,14 @@ class _Server {
     bool isPrivate = true,
   }) async {
     log.add('upload $fileName');
-    if (uploadFails) throw NetworkError(message: 'connection dropped');
+    if (refuses.contains(fileName)) {
+      throw ValidationException('File size exceeded', {
+        'exc_type': 'MaxFileSizeReachedError',
+      });
+    }
+    if (uploadFails || uploadDrops-- > 0) {
+      throw NetworkError(message: 'connection dropped');
+    }
     return {'name': fileName, 'file_url': '/files/$fileName'};
   }
 }

@@ -52,7 +52,10 @@ class OfflinePushFixture {
 
   late final OutboxDao outbox = OutboxDao(db.rawDatabase);
 
-  late final PushEngine engine = PushEngine(
+  late final PushEngine engine = newEngine();
+
+  /// Another engine over the same database, as after an app restart.
+  PushEngine newEngine() => PushEngine(
     db: db.rawDatabase,
     outboxDao: outbox,
     attachmentDao: PendingAttachmentDao(db.rawDatabase),

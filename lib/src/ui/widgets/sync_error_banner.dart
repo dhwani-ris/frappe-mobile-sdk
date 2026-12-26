@@ -46,6 +46,13 @@ String _extractFirstUsefulLine(String raw) {
   if (nl >= 0) s = s.substring(0, nl);
   s = s.trim();
 
+  // The field and record before the dash are for the log; what follows it is
+  // written for the user.
+  if (s.startsWith('BlockedByUpstream ')) {
+    final dash = s.indexOf(' — ');
+    return dash < 0 ? '' : s.substring(dash + 3).trim();
+  }
+
   // Strip common exception prefixes so the user sees the message, not
   // the wrapper class.
   for (final prefix in const [

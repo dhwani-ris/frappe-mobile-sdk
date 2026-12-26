@@ -133,8 +133,11 @@ class OutboxDao {
 
     if (operation == OutboxOperation.submit ||
         operation == OutboxOperation.cancel) {
-      // SUBMIT/CANCEL never collapse — they're docstatus transitions
-      // distinct from prior INSERT/UPDATE rows.
+      // SUBMIT/CANCEL never collapse into INSERT/UPDATE rows — they're
+      // docstatus transitions of their own. One that is still waiting is
+      // replaced, so the corrected save does not submit the document twice,
+      // and the new row is stamped after the save it belongs to.
+      await _cancelWaiting(doctype, mobileUuid, [operation]);
       await insertPending(
         doctype: doctype,
         mobileUuid: mobileUuid,
@@ -200,6 +203,31 @@ class OutboxDao {
     );
     return RecordSaveResult.enqueued;
   }
+
+  /// Cancels a queued SUBMIT or CANCEL of this document that was not sent yet.
+  /// Used when the user discards the edit that it was waiting for.
+  Future<void> cancelWaitingDocstatusChange({
+    required String doctype,
+    required String mobileUuid,
+  }) => _cancelWaiting(doctype, mobileUuid, const [
+    OutboxOperation.submit,
+    OutboxOperation.cancel,
+  ]);
+
+  Future<void> _cancelWaiting(
+    String doctype,
+    String mobileUuid,
+    List<OutboxOperation> operations,
+  ) => _db.delete(
+    'outbox',
+    where:
+        '$_collapsableWhereClause AND operation IN '
+        '(${List.filled(operations.length, '?').join(', ')})',
+    whereArgs: [
+      ..._collapsableWhereArgs(doctype, mobileUuid),
+      for (final o in operations) o.wireName,
+    ],
+  );
 
   /// Cancels every collapsable (non-in_flight, non-done) outbox row for
   /// this uuid. Used by [OfflineRepository.deleteDocument] when the
