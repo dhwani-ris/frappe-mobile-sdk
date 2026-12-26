@@ -28,6 +28,7 @@ import '../models/link_search_policy.dart';
 import '../models/offline_mode.dart';
 import '../models/offline_mode_notifier.dart';
 import '../models/session_user.dart';
+import '../models/unsynced_work.dart';
 import '../query/unified_resolver.dart';
 import '../services/auth_service.dart';
 import '../services/local_writer.dart';
@@ -919,8 +920,15 @@ class FrappeSDK {
     return ok;
   }
 
-  /// Logout and fully wipe local DB state. Set [clearDatabase] = false to
-  /// keep every table untouched (e.g. when the caller drives its own teardown).
+  /// Work that exists only on this device and that [logout] would destroy.
+  /// Throws when the local database cannot be read. `confirmLogout` uses this
+  /// to warn the user; call it yourself if you build your own logout screen.
+  Future<UnsyncedWork> unsyncedWork() => repository.unsyncedWork();
+
+  /// Logout and fully wipe local DB state, **without asking**: unsynced
+  /// documents and attachments are lost. Call `confirmLogout` first. Set
+  /// [clearDatabase] = false to keep every table untouched (e.g. when the
+  /// caller drives its own teardown).
   ///
   /// **Full nuke:** drops every application-owned table — including
   /// `doctype_meta` and `sdk_meta` — and rebuilds the base schema from

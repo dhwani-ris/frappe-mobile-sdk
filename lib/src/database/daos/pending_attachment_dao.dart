@@ -68,6 +68,16 @@ class PendingAttachmentDao {
     return rows.map(PendingAttachment.fromMap).toList();
   }
 
+  /// How many attachments, across all documents, have not reached the server.
+  /// Counts `failed` and `rejected` too: their file is still only on the device.
+  Future<int> countUnresolved() async {
+    final rows = await _db.rawQuery(
+      'SELECT COUNT(*) AS n FROM pending_attachments WHERE state != ?',
+      [AttachmentState.done.wireName],
+    );
+    return rows.first['n'] as int;
+  }
+
   /// Every row for the doc, in any state. Used to build the marker-resolution
   /// map so a marker left behind by an interrupted writeback still resolves
   /// from the already-recorded `server_file_url`.

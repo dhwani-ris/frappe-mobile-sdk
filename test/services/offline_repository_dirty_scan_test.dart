@@ -148,6 +148,69 @@ void main() {
     },
   );
 
+  test('a failed read throws instead of returning no pending work', () async {
+    await insertRow('Customer', 'c1', 'dirty');
+    await appDb.rawDatabase.execute('DROP TABLE doctype_meta');
+    await expectLater(repo.getDirtyDocuments(), throwsA(isA<Exception>()));
+    await expectLater(repo.unsyncedWork(), throwsA(isA<Exception>()));
+  });
+
+  test('a closed database throws instead of returning no work', () async {
+    await insertRow('Customer', 'c1', 'dirty');
+    await appDb.rawDatabase.close();
+    await expectLater(repo.getDirtyDocuments(), throwsA(anything));
+    await expectLater(repo.unsyncedWork(), throwsA(anything));
+  });
+
+  group('unsyncedWork', () {
+    Future<void> queue(String doctype, String uuid, String state) =>
+        appDb.rawDatabase.insert('outbox', {
+          'doctype': doctype,
+          'mobile_uuid': uuid,
+          'operation': 'INSERT',
+          'state': state,
+          'created_at': 1,
+        });
+    Future<void> attach(String state) =>
+        appDb.rawDatabase.insert('pending_attachments', {
+          'parent_uuid': 'c1',
+          'parent_doctype': 'Customer',
+          'parent_fieldname': 'photo',
+          'local_path': '/tmp/$state.jpg',
+          'state': state,
+          'created_at': 1,
+        });
+
+    test('is empty when everything reached the server', () async {
+      await insertRow('Customer', 'c1', 'synced');
+      await queue('Customer', 'c1', 'done');
+      await attach('done');
+      expect((await repo.unsyncedWork()).isEmpty, isTrue);
+    });
+
+    test('counts a document once, however many queue rows it has', () async {
+      await insertRow('Customer', 'c1', 'dirty');
+      await queue('Customer', 'c1', 'pending');
+      await queue('Customer', 'c1', 'failed');
+      expect((await repo.unsyncedWork()).documents, {'Customer': 1});
+    });
+
+    test('counts queued work whose row is gone', () async {
+      await queue('Supplier', 's9', 'paused');
+      expect((await repo.unsyncedWork()).documents, {'Supplier': 1});
+    });
+
+    test('counts attachments that failed or were refused', () async {
+      for (final state in ['pending', 'uploading', 'failed', 'rejected']) {
+        await attach(state);
+      }
+      await attach('done');
+      final work = await repo.unsyncedWork();
+      expect(work.attachments, 4);
+      expect(work.isNotEmpty, isTrue);
+    });
+  });
+
   test('online mode short-circuits to empty (outbox is canonical)', () async {
     final onlineRepo = OfflineRepository(
       appDb,

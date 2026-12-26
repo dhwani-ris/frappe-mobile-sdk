@@ -251,6 +251,9 @@ class UnifiedResolver {
       if (raw is num) return raw.toInt();
       return 0;
     } on DatabaseException catch (e) {
+      // Only a missing table means "no records". Any other failure must not
+      // read as 0, or a screen reports unsynced work as synced.
+      if (!e.isNoSuchTableError()) rethrow;
       // Table doesn't exist yet — pull engine creates it lazily.
       sdkLog(
         'UnifiedResolver.count: table "$tableName" not yet created, '
