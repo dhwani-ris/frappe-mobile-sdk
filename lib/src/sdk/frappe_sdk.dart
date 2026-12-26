@@ -62,6 +62,16 @@ class FrappeSDK {
   /// to `docstatus=1` on sync).
   final PayloadTransformerFn? payloadTransformer;
 
+  /// Send each document as soon as possible and its attachments afterwards, so
+  /// a slow or stuck file does not hold back the record. Default false: a
+  /// document waits until all of its attachments have uploaded.
+  ///
+  /// The document is not counted as synced until its attachments are on the
+  /// server. Until then, people using the server see it without them, and
+  /// server code that runs on save runs twice. Attachments in mandatory
+  /// fields, and those of a document about to be submitted, still go first.
+  final bool sendDocumentsBeforeAttachments;
+
   /// Called when SQLite FFI initialization fails before the MethodChannel
   /// fallback activates. Use to record a non-fatal Crashlytics event.
   /// The SDK continues normally on the MethodChannel path regardless.
@@ -242,6 +252,7 @@ class FrappeSDK {
     required this.baseUrl,
     this.databaseAppName,
     this.payloadTransformer,
+    this.sendDocumentsBeforeAttachments = false,
     this.onFfiInitFailure,
     this.onResolvedExisting,
     this.pullPageSize = 500,
@@ -282,6 +293,7 @@ class FrappeSDK {
     this.tamperProtectionChecks = const {},
     this.tamperProtectionRestartGapMs = 600000,
     this.linkSearchPolicy = const LinkSearchPolicy(),
+    this.sendDocumentsBeforeAttachments = false,
   }) : databaseAppName = null,
        payloadTransformer = null,
        onFfiInitFailure = null {
@@ -514,6 +526,7 @@ class FrappeSDK {
       // each doctype's pull loop runs.
       schemaReconciler: _repository!.reconcileParentTableForMeta,
       payloadTransformer: payloadTransformer,
+      sendDocumentsBeforeAttachments: sendDocumentsBeforeAttachments,
       pullPageSize: pullPageSize,
       // Supplies error-log capture with the current user identity + roles.
       sessionUserService: _sessionUserService,

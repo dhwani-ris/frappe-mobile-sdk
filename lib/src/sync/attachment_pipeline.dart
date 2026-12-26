@@ -340,9 +340,14 @@ class AttachmentPipeline {
   /// document would push "successfully" with the literal string `pending:42`
   /// stored in Frappe. Under the push gate this should be unreachable; it
   /// exists so any future regression is loud instead of silent.
+  ///
+  /// [dropUnresolved] leaves those fields out instead, for a document sent
+  /// before its attachments (`PushEngine.sendDocumentsBeforeAttachments`). The
+  /// marker itself never reaches the wire either way.
   static Map<String, Object?> inlinePayload(
     Map<String, Object?> payload, {
     required Map<int, AttachmentUploadResult> resolved,
+    bool dropUnresolved = false,
   }) {
     final out = <String, Object?>{};
     for (final entry in payload.entries) {
@@ -351,6 +356,7 @@ class AttachmentPipeline {
         final id = int.tryParse(v.substring(kPendingMarkerPrefix.length));
         final r = id == null ? null : resolved[id];
         if (r == null) {
+          if (dropUnresolved) continue;
           throw StateError(
             'Unresolved attachment marker "$v" for field "${entry.key}" '
             'reached the payload. The push gate should have blocked this '
@@ -364,6 +370,7 @@ class AttachmentPipeline {
             return inlinePayload(
               Map<String, Object?>.from(e),
               resolved: resolved,
+              dropUnresolved: dropUnresolved,
             );
           }
           return e;

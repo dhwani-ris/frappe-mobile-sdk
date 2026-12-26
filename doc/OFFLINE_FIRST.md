@@ -285,6 +285,34 @@ Attachments queued for offline upload live in `pending_attachments`. Each row ho
 4. The returned `file_url` is inlined into the parent payload via `pending:<id>` markers.
 5. The parent INSERT/UPDATE commits. Server-side relink handlers wire each File row to its real `(doctype, name, attached_to_field)`.
 
+### Sending documents first
+
+By default a document waits until every one of its attachments has uploaded, so one large or stuck file holds back the whole record. To send records first:
+
+```dart
+final sdk = FrappeSDK(
+  baseUrl: 'https://your-site.example',
+  sendDocumentsBeforeAttachments: true,
+);
+```
+
+1. Every queued document is sent without the attachments that are still on the device.
+2. In the transaction that stores the server's reply, the outbox row becomes an `UPDATE` that carries only the attachments. If the app closes at any point, the next sync continues from there.
+3. Once no documents are left to send, the attachments upload and that `UPDATE` puts them on their documents.
+
+The document keeps `sync_status = 'dirty'` until step 3 succeeds. If a file cannot upload, its outbox row is `blocked` and names the file, and the user can still edit and sync the document.
+
+Attachments still go first when sending them later could not work:
+
+- the attachment is in a mandatory field, on the document or on a child row;
+- the document has a submit or cancel queued, or your `payloadTransformer` sets `docstatus` to 1.
+
+Before you turn it on, check that your server accepts it:
+
+- Server code that runs on save (`validate`, `on_update`, webhooks, notifications) runs once for the document and again for its attachments.
+- People using the server see the document without its files until they arrive.
+- If someone edits the document on the server while a file waits, their edits are kept, with one exception. A child table that holds a waiting attachment is sent in full, so it replaces their changes to that table. With a `payloadTransformer`, the whole document is sent again, so this applies to every child table.
+
 ### Server-side relink
 
 | Owner | Handled by | Where |

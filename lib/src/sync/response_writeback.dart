@@ -1,9 +1,21 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
+import '../database/daos/pending_attachment_dao.dart';
 import '../database/schema/system_columns.dart';
+import '../models/doc_type_meta.dart';
 import '../models/outbox_row.dart';
+import '../utils/attachment_paths.dart';
+import 'payload_serializer.dart';
 import 'push_error.dart';
+
+/// `docs__<doctype>.sync_op` of a document the server has accepted while its
+/// attachments are still on the device. The queued UPDATE row then carries only
+/// the attachments. Any later save overwrites it with INSERT/UPDATE, so an edit
+/// is always sent in full.
+const String kSyncOpAttachments = 'ATTACHMENTS';
 
 /// Applies a successful Frappe push response to local state. Spec §5.2.
 ///
@@ -16,37 +28,50 @@ import 'push_error.dart';
 ///    `name` + `modified` for that idx slot.
 /// 3. Flips the originating outbox row to `done`, stamping its
 ///    `server_name` and `last_attempt_at`.
+///
+/// When the document was sent before its attachments
+/// (`attachmentsDeferredFor`), step 3 re-queues the row as an UPDATE that
+/// carries only the attachments, and the document stays `dirty`. That happens
+/// in the same transaction, so a crash cannot leave a document marked synced
+/// with a file still on the device.
 class ResponseWriteback {
   /// Apply in a fresh `db.transaction(...)`. Use this when no surrounding
   /// transaction is active (tests, single-shot callers). PushEngine routes
   /// through [WriteQueue] in production, which calls [applyInTxn] directly.
-  static Future<void> apply({
+  ///
+  /// Returns true when the row was re-queued to carry its attachments.
+  static Future<bool> apply({
     required Database db,
     required OutboxRow row,
     required String parentTable,
     required Map<String, String> childTablesByFieldname,
     required Map<String, dynamic> response,
-  }) async {
-    await db.transaction((txn) async {
-      await applyInTxn(
-        txn: txn,
-        row: row,
-        parentTable: parentTable,
-        childTablesByFieldname: childTablesByFieldname,
-        response: response,
-      );
-    });
-  }
+    DocTypeMeta? attachmentsDeferredFor,
+  }) => db.transaction(
+    (txn) => applyInTxn(
+      txn: txn,
+      row: row,
+      parentTable: parentTable,
+      childTablesByFieldname: childTablesByFieldname,
+      response: response,
+      attachmentsDeferredFor: attachmentsDeferredFor,
+    ),
+  );
 
   /// Apply using a caller-supplied transaction. PushEngine's WriteQueue
   /// path uses this so we don't nest `db.transaction(...)` (sqflite would
   /// deadlock).
-  static Future<void> applyInTxn({
+  ///
+  /// [attachmentsDeferredFor] is the document's meta when it was sent without
+  /// its attachments, otherwise null. Returns true when the row was re-queued
+  /// to carry them.
+  static Future<bool> applyInTxn({
     required Transaction txn,
     required OutboxRow row,
     required String parentTable,
     required Map<String, String> childTablesByFieldname,
     required Map<String, dynamic> response,
+    DocTypeMeta? attachmentsDeferredFor,
   }) async {
     // DELETE: server sends no body. Hard-delete the local mirror and outbox
     // row — the tombstone is no longer needed once the server confirms.
@@ -64,7 +89,7 @@ class ResponseWriteback {
         );
       }
       await txn.delete('outbox', where: 'id = ?', whereArgs: [row.id]);
-      return;
+      return false;
     }
 
     // Frappe usually returns the server-assigned id as `name`. Some
@@ -88,12 +113,11 @@ class ResponseWriteback {
     // handling".
     final more = await txn.rawQuery(
       '''
-      SELECT 1 FROM outbox
+      SELECT operation FROM outbox
        WHERE doctype = ?
          AND mobile_uuid = ?
          AND id != ?
          AND state IN (?, ?, ?, ?, ?)
-       LIMIT 1
       ''',
       [
         row.doctype,
@@ -106,7 +130,18 @@ class ResponseWriteback {
         OutboxState.conflict.wireName,
       ],
     );
-    final hasMore = more.isNotEmpty;
+    // Checked here, not when the document was sent: the user may have removed
+    // the attachment, edited the document or deleted it while it was in flight.
+    // A newer save already has its own row, which will carry the attachments.
+    final requeueForAttachments =
+        attachmentsDeferredFor != null &&
+        !more.any(
+          (r) => const {'INSERT', 'UPDATE', 'DELETE'}.contains(r['operation']),
+        ) &&
+        (await PendingAttachmentDao(
+          txn,
+        ).findUnresolvedForTopParent(row.mobileUuid)).isNotEmpty;
+    final hasMore = more.isNotEmpty || requeueForAttachments;
 
     // Frappe assigns `owner` / `creation` on insert and `modified_by` on every
     // save, and the push response is the first place a client legitimately
@@ -221,8 +256,47 @@ class ResponseWriteback {
       }
     }
 
+    if (requeueForAttachments) {
+      // What the server now holds is the merge base for the attachments push:
+      // this row, minus the attachments the server has not seen.
+      final accepted = (await txn.query(
+        parentTable,
+        where: 'mobile_uuid = ?',
+        whereArgs: [row.mobileUuid],
+        limit: 1,
+      )).first;
+      final base =
+          PayloadSerializer.serializeForBase(accepted, attachmentsDeferredFor)
+            ..updateAll(
+              (_, v) =>
+                  v is String && v.startsWith(kPendingMarkerPrefix) ? null : v,
+            );
+      await txn.update(
+        parentTable,
+        <String, Object?>{
+          'sync_op': kSyncOpAttachments,
+          'push_base_payload': jsonEncode(base),
+        },
+        where: 'mobile_uuid = ?',
+        whereArgs: [row.mobileUuid],
+      );
+      await txn.update(
+        'outbox',
+        <String, Object?>{
+          'operation': OutboxOperation.update.wireName,
+          'state': OutboxState.pending.wireName,
+          'error_code': null,
+          'error_message': null,
+        },
+        where: 'id = ?',
+        whereArgs: [row.id],
+      );
+      return true;
+    }
+
     // Outbox holds only owed-to-server work (Invariant 2). Delete the
     // row outright instead of marking it `done`.
     await txn.delete('outbox', where: 'id = ?', whereArgs: [row.id]);
+    return false;
   }
 }
