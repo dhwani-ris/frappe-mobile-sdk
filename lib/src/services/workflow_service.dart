@@ -47,8 +47,12 @@ class WorkflowService {
     return list;
   }
 
-  /// Applies a workflow transition (e.g. "Approve", "Reject").
-  /// Returns the updated document as returned by Frappe (use to refresh form data).
+  /// Applies a workflow transition (e.g. "Approve", "Reject") and returns the
+  /// document as the server saved it.
+  ///
+  /// The server can answer without a document, for example when it submits in
+  /// the background. The map then has no `doctype`. Check for that before you
+  /// store it.
   Future<Map<String, dynamic>> applyWorkflow(
     String doctype,
     String docname,
@@ -61,10 +65,8 @@ class WorkflowService {
         'action': action,
       },
     );
-    if (result is Map<String, dynamic>) return result;
-    if (result != null && result is! Map<String, dynamic>) {
-      return {'name': docname};
-    }
-    return {'name': docname};
+    if (result is! Map<String, dynamic>) return {'name': docname};
+    final message = result['message'];
+    return message is Map<String, dynamic> ? message : result;
   }
 }

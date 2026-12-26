@@ -879,16 +879,49 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
 
   Future<void> _applyWorkflowAction(String action) async {
     if (widget.api == null || widget.document?.serverId == null) return;
+    final doctype = widget.meta.name;
+    final document = widget.document!;
+    final serverName = document.serverId!;
     try {
       final updated = await _workflowService!.applyWorkflow(
-        widget.meta.name,
-        widget.document!.serverId!,
+        doctype,
+        serverName,
         action,
       );
-      await widget.repository.saveDocument(
-        doctype: widget.meta.name,
-        data: {...updated, 'mobile_uuid': widget.document!.localId},
+      if (updated['doctype'] != doctype ||
+          updated['name']?.toString() != serverName) {
+        if (mounted) {
+          showStatusSnackBar(
+            context,
+            sdkTr(
+              'The server did not return the updated document. '
+              'Sync to see its current state.',
+            ),
+            severity: SnackBarSeverity.error,
+          );
+        }
+        return;
+      }
+      final local = await widget.repository.getRowFromPerDoctypeTable(
+        doctype,
+        serverName,
       );
+      if (local == null || local['sync_status'] == 'synced') {
+        // The server has saved it already. Sent again, it would run the save
+        // hooks twice, and a cancelled document would be refused.
+        await widget.repository.applyServerDocument(
+          doctype: doctype,
+          serverName: serverName,
+          data: updated,
+        );
+      } else {
+        // An edit is still waiting on the device. The server's copy replaces it
+        // and goes out in its place.
+        await widget.repository.saveDocument(
+          doctype: doctype,
+          data: {...updated, 'mobile_uuid': document.localId},
+        );
+      }
       if (mounted) {
         setState(() {
           _workflowUpdatedDocData = updated;
@@ -1335,12 +1368,12 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
             savedData = Map<String, dynamic>.from(payload);
           }
         } else {
-          final existingData = Map<String, dynamic>.from(widget.document!.data);
+          final existingData = Map<String, dynamic>.from(_currentDocData);
           existingData.addAll(payload);
           final outgoing = Map<String, dynamic>.from(existingData);
           dropBlanksNotLoaded(
             outgoing,
-            loaded: widget.document!.data,
+            loaded: _currentDocData,
             meta: widget.meta,
           );
           if (widget.meta.isTree) {
@@ -1411,7 +1444,7 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
           data: payload,
         );
       } else {
-        final existingData = Map<String, dynamic>.from(widget.document!.data);
+        final existingData = Map<String, dynamic>.from(_currentDocData);
         existingData.addAll(payload);
         await widget.repository.saveDocument(
           doctype: widget.meta.name,
@@ -1423,7 +1456,7 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
         final savedData =
             widget.document == null
                   ? Map<String, dynamic>.from(payload)
-                  : Map<String, dynamic>.from(widget.document!.data)
+                  : Map<String, dynamic>.from(_currentDocData)
               ..addAll(payload);
         setState(() {
           _baselineFormData = savedData;

@@ -55,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A record submitted offline whose create the server refused could not be corrected in `FormScreen`.** It was read-only. It can be edited again until the server has it. A record that the server already has stays read-only, because the device cannot tell whether it was submitted there.
 - **A file the server refused stopped the files after it from uploading.** They now upload, and files that failed before are tried last.
 - **A removed child row whose file was still queued held the document back for ever**, although no row used the file. The file now leaves the queue with its row.
+- **A workflow action in `FormScreen` could empty the document.** The form saved the server's reply with its `{"message": ...}` envelope, so every field was blank. In offline mode the next sync sent the blanks to the server. In online mode the form tried to create a second document.
+  - `WorkflowService.applyWorkflow` returns the document itself, with or without the envelope. If your app read `result['message']`, read `result`.
+  - The form stores the returned document as synced and does not send it again. An action that cancels a document no longer ends with an error. ([#182], except for a document with an unsent edit: the server's copy still replaces the edit and is sent.)
+  - When the reply is not this document, the form shows an error and leaves the local copy as it is.
+  - An edit saved after the action builds on the returned document, not on the one from before it.
 
 ## [2.0.0-beta.5] - 2026-10-24
 
@@ -727,5 +732,6 @@ Major release: offline-first foundation, server-driven offline-mode toggle, and 
 [#175]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/175
 [#176]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/176
 [#181]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/181
+[#182]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/182
 [#184]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/184
 [#192]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/192

@@ -16,6 +16,12 @@ This file documents how workflows are surfaced in the SDK UI and points to the S
 - **New document**: shows Save; workflow actions only after the first save
 - **Submitted documents** (`docstatus == 1`): treated as read-only
 
+## After an action
+
+`apply_workflow` saves the document on the server and returns it. `FormScreen` stores that copy as synced and does not send it again. If the document has an unsent edit on the device, the server's copy replaces the edit and is sent again.
+
+The server can answer without a document, for example when it submits in the background. `FormScreen` then shows an error and leaves the local copy as it is until the next sync. If you call `WorkflowService.applyWorkflow` yourself, check `doctype` and `name` in the result before you store it.
+
 ## Related code
 
 - `lib/src/models/doc_type_meta.dart`
