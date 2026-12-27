@@ -208,6 +208,55 @@ void main() {
       expect(find.text('Login with OAuth'), findsOneWidget);
     });
 
+    testWidgets("an app puts its own name, logo and footer on the screen", (
+      tester,
+    ) async {
+      await _pump(
+        tester,
+        auth: _FakeAuth(),
+        config: _config(),
+        style: const LoginScreenStyle(
+          title: 'My app',
+          header: Text('My logo'),
+          footer: Text('Made by us'),
+          loginLabel: 'Sign in',
+        ),
+      );
+      expect(find.widgetWithText(AppBar, 'My app'), findsOneWidget);
+      expect(find.text('My logo'), findsOneWidget);
+      expect(find.text('Made by us'), findsOneWidget);
+      expect(find.widgetWithText(ElevatedButton, 'Sign in'), findsOneWidget);
+      expect(find.byIcon(Icons.login), findsNothing);
+      expect(find.textContaining('Frappe'), findsNothing);
+      expect(
+        tester.getTopLeft(find.text('My logo')).dy,
+        lessThan(tester.getTopLeft(_field('Username / Email')).dy),
+      );
+      expect(
+        tester.getTopLeft(find.text('Made by us')).dy,
+        greaterThan(tester.getTopLeft(find.text('Sign in')).dy),
+      );
+    });
+
+    testWidgets('without a style the screen looks as before', (tester) async {
+      await _pump(tester, auth: _FakeAuth(), config: _config());
+      expect(find.widgetWithText(AppBar, 'Frappe Login'), findsOneWidget);
+      expect(find.text('Login to Frappe'), findsOneWidget);
+      expect(find.byIcon(Icons.login), findsOneWidget);
+      expect(find.widgetWithText(ElevatedButton, 'Login'), findsOneWidget);
+    });
+
+    testWidgets('the app bar can be left out', (tester) async {
+      await _pump(
+        tester,
+        auth: _FakeAuth(),
+        config: _config(),
+        style: const LoginScreenStyle(showAppBar: false),
+      );
+      expect(find.byType(AppBar), findsNothing);
+      expect(_field('Password'), findsOneWidget);
+    });
+
     testWidgets('custom style overrides the icon size and title style', (
       tester,
     ) async {

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **An app can put its own name and logo on the login screen.** `LoginScreenStyle` takes `header`, `footer`, `title`, `loginLabel` and `showAppBar`. Without them the screen looks as before.
+
 ### Changed
 
 - **Online-first Link pickers search the server, so every record of a large target is reachable.**
