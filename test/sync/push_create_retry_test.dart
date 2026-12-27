@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:frappe_mobile_sdk/src/api/create_idempotency.dart';
 import 'package:frappe_mobile_sdk/src/database/daos/pending_attachment_dao.dart';
 import 'package:frappe_mobile_sdk/src/models/doc_field.dart';
 import 'package:frappe_mobile_sdk/src/models/doc_type_meta.dart';
@@ -155,6 +156,80 @@ void main() {
     expect((await fx.row('docs__visit', uuid))['sync_status'], 'synced');
     expect(await fx.outboxRows(), isEmpty);
   });
+
+  test('saved twice before the first push, its reply lost: a value changed '
+      'back to the first one reaches the server', () async {
+    loseReplies();
+    final uuid = await save('first');
+    await save('second', uuid: uuid);
+    await fx.engine.runOnce();
+
+    fx.onSend = (_, payload, _) async => store(payload);
+    await save('first', uuid: uuid);
+    await fx.engine.runOnce();
+
+    expect(stored!['title'], 'first');
+    expect(await fx.outboxRows(), isEmpty);
+  });
+
+  test('saved twice before the first push, its reply lost, not edited since: '
+      'no update, which a user who may only create cannot send', () async {
+    loseReplies();
+    final uuid = await save('first');
+    await save('second', uuid: uuid);
+    await fx.engine.runOnce();
+    fx.calls.clear();
+
+    fx.onSend = (_, payload, _) async => store(payload);
+    await fx.engine.runOnce();
+
+    expect(fx.calls, isEmpty);
+    expect((await fx.row('docs__visit', uuid))['sync_status'], 'synced');
+    expect(await fx.outboxRows(), isEmpty);
+  });
+
+  test('the earlier create lands after the lookup and before the second one: '
+      'the edit follows as an update', () async {
+    fx.onSend = (_, _, _) async => throw TimeoutError(message: 'no reply');
+    final uuid = await save('typo');
+    await fx.engine.runOnce();
+    await save('corrected', uuid: uuid);
+    fx.calls.clear();
+
+    // The lookup finds nothing, then the server commits the first version and
+    // the create guard answers the second create with it.
+    fx.onSend = (method, payload, _) async {
+      if (method == 'PUT') return store(payload);
+      store({...payload, 'title': 'typo'});
+      return asResolvedExisting(stored!);
+    };
+    await fx.engine.runOnce();
+    await fx.engine.runOnce();
+
+    expect(fx.calls.map((c) => c.$1), ['POST', 'PUT']);
+    expect(stored!['title'], 'corrected');
+    expect((await fx.row('docs__visit', uuid))['sync_status'], 'synced');
+    expect(await fx.outboxRows(), isEmpty);
+  });
+
+  test(
+    'a second create row left by an older version is sent as an update',
+    () async {
+      final uuid = await save('first');
+      fx.onSend = (_, payload, _) async => store(payload);
+      await fx.engine.runOnce();
+      await save('second', uuid: uuid);
+      await fx.db.rawDatabase.update('outbox', {
+        'operation': OutboxOperation.insert.wireName,
+      });
+      fx.calls.clear();
+      await fx.engine.runOnce();
+
+      expect(fx.calls.map((c) => c.$1), ['PUT']);
+      expect(stored!['title'], 'second');
+      expect(await fx.outboxRows(), isEmpty);
+    },
+  );
 
   test('a create that never arrived is sent again', () async {
     fx.onSend = (_, _, _) async => throw NetworkError(message: 'offline');

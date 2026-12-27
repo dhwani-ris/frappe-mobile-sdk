@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`FrappeSDK(sendDocumentsBeforeAttachments: true)`** sends each document without waiting for its attachments, so a slow or stuck file no longer holds back the record. Every queued document goes first, then the attachments. The document stays unsynced on the device until all of its attachments are on the server. Off by default. See "Sending documents first" in `doc/OFFLINE_FIRST.md` for when attachments still go first.
   - One file that the server refuses, or that never uploads, does not keep the document's other files off it. The row stays `blocked` and names the stuck file.
   - Files in mandatory fields go with the document, and the others follow. A field with a `mandatory_depends_on` rule counts as mandatory.
+- **`FrappeSDK(skipLinkedDoctypes: {'User'})`** stops the offline download at the listed doctypes. One Link to `User` otherwise brings in dozens of framework doctypes, and each sync asks for them again. Nothing is skipped by default.
+- **An app can put its own name and logo on the login screen.** `LoginScreenStyle` takes `header`, `footer`, `title`, `loginLabel` and `showAppBar`. Without them the screen looks as before.
+- `FrappeClient.call` takes a `timeout` for that one call.
+- `SyncMode` is exported from the package.
 
 ### Changed
 
@@ -43,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A field added to a child table on the server never reached the device.** Child table definitions came with their form but were not stored, so the device kept the first copy for ever and dropped the new field when it pulled. They are now stored with the form, and the local table gets the new columns. A device that was set up by an older version fetches its forms once more to catch up. Records that are already on the device show the new field after they are pulled again. ([#181])
 - **`MetaService.ensureUpToDate` reported a new field but did not add its column**, so the next pull or save of that doctype failed. ([#146])
 - A new field whose name is an SQL keyword, such as `order` or `group`, could not be added to an existing local table.
-- **An edit made while the record's first push was running was lost.** It was queued as a second create, answered with the existing record and dropped. It is now sent as an update. ([#167])
+- **An edit made while the record's first push was running was lost.** It was queued as a second create, answered with the existing record and dropped. It is now sent as an update, also when an older version of the SDK left it in the queue. The same holds for a record edited after an attempt whose answer never arrived. ([#167])
 - **A create whose answer was lost could be parked as refused, or make a second record.** Before it sends a create again, the push asks the server whether the record is already there. If the user has corrected the record since, the correction is sent as an update. `CreateIdempotencyGuard` treats `UniqueValidationError` the same way. ([#169], and the offline half of [#170])
 - **An update wrote empty values over fields that the device had never received**, and an empty table deleted every row of that table on the server. Such fields are now left out. ([#175])
 - **Tree doctypes:** a push no longer sends `lft`, `rgt` and `old_parent`, which could put old tree positions back on the server. ([#176])
@@ -60,13 +64,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The form stores the returned document as synced and does not send it again. An action that cancels a document no longer ends with an error. ([#182], except for a document with an unsent edit: the server's copy still replaces the edit and is sent.)
   - When the reply is not this document, the form shows an error and leaves the local copy as it is.
   - An edit saved after the action builds on the returned document, not on the one from before it.
+- **Opening the local database no longer depends on `execute` accepting a statement that returns a row.** `PRAGMA mmap_size` answers with the new size. SQLCipher on Android refuses such a statement in `execute`, so an app that opened its database encrypted could not start. It is now sent as a query.
+- **Opening a record replaced a stored value with the fetched one on a field with "Fetch if Empty".** The stored value now stays, as in Desk.
+- Sync errors are shown as readable text, not as a raw exception or an HTML page.
 
 ## [2.0.0-beta.5] - 2026-10-24
-### Fixed
-
-- **Opening the local database no longer depends on `execute` accepting a statement that returns a row.** `PRAGMA mmap_size` answers with the new size. SQLCipher on Android refuses such a statement in `execute`, so an app that opened its database encrypted could not start. It is now sent as a query.
-- **`FrappeSDK(skipLinkedDoctypes: {'User'})`** stops the offline download at the listed doctypes. One Link to `User` otherwise brings in dozens of framework doctypes, and each sync asks for them again. Nothing is skipped by default.
-- **An app can put its own name and logo on the login screen.** `LoginScreenStyle` takes `header`, `footer`, `title`, `loginLabel` and `showAppBar`. Without them the screen looks as before.
 
 ### Changed
 

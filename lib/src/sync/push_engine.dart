@@ -14,6 +14,7 @@ import '../database/table_name.dart';
 import '../models/doc_type_meta.dart';
 import '../models/meta_resolver.dart';
 import '../models/outbox_row.dart';
+import '../api/create_idempotency.dart';
 import 'attachment_pipeline.dart';
 import 'child_table_info.dart';
 import 'idempotency_strategy.dart';
@@ -458,11 +459,22 @@ class PushEngine {
     await outboxDao.markInFlight(row.id);
     try {
       await _requireSaveSentBefore(row);
+      row = await _asUpdateIfCreated(row);
+      // Read before the attempt, which clears it.
+      final base = row.operation == OutboxOperation.insert
+          ? await _baseOfEditSinceAttempt(row)
+          : null;
       if (row.operation == OutboxOperation.insert &&
-          await _adoptEarlierCreate(row)) {
+          await _adoptEarlierCreate(row, base)) {
         return;
       }
       final sent = await _dispatchOnce(row);
+      if (base != null && sent.response[kResolvedExistingKey] == true) {
+        // An earlier create arrived after the lookup above. The server has the
+        // version from before the edit.
+        await _sendEditOfCreated(row, sent.response['name'] as String, base);
+        return;
+      }
       final requeued = await _writeBack(
         row,
         sent.response,
@@ -572,6 +584,50 @@ class PushEngine {
     );
   }
 
+  /// A document saved again while its INSERT was in flight has a second INSERT
+  /// row, because a row in flight takes no more edits. [ResponseWriteback]
+  /// turns it into an UPDATE. This covers one that an older version left behind:
+  /// as a create it would be answered with the existing document, and the edit
+  /// would be lost while the row counts as sent.
+  Future<OutboxRow> _asUpdateIfCreated(OutboxRow row) async {
+    if (row.operation != OutboxOperation.insert) return row;
+    final doc = await _docColumns(row, const ['server_name']);
+    if ((doc['server_name'] as String? ?? '').isEmpty) return row;
+    await db.update(
+      'outbox',
+      <String, Object?>{'operation': OutboxOperation.update.wireName},
+      where: 'id = ?',
+      whereArgs: [row.id],
+    );
+    return (await outboxDao.findById(row.id)) ?? row;
+  }
+
+  /// What the last attempt to create [row]'s document sent, if the user has
+  /// saved the document since. Null when they have not.
+  ///
+  /// Each attempt clears it ([_beginAttempt]) and the next save fills it. No
+  /// timestamps are compared, because the device clock can be moved.
+  Future<String?> _baseOfEditSinceAttempt(OutboxRow row) async {
+    final base = (await _docColumns(row, const [
+      'push_base_payload',
+    ]))['push_base_payload'];
+    return base is String && base.isNotEmpty ? base : null;
+  }
+
+  Future<Map<String, Object?>> _docColumns(
+    OutboxRow row,
+    List<String> columns,
+  ) async {
+    final rows = await db.query(
+      await metaDao.tableNameFor(row.doctype),
+      columns: columns,
+      where: 'mobile_uuid = ?',
+      whereArgs: [row.mobileUuid],
+      limit: 1,
+    );
+    return rows.isEmpty ? const {} : rows.first;
+  }
+
   /// Handles a create that was sent before and is on the server although no
   /// reply came: a timeout, or an app closed in the middle. Returns false when
   /// it was never sent or the server does not have it, so it must be sent.
@@ -580,50 +636,59 @@ class PushEngine {
   /// unique `mobile_uuid` be refused with a validation error and parked.
   ///
   /// The server holds what was sent then. If the user has edited the document
-  /// since, the edit goes out as an UPDATE, merged like any other conflict.
-  Future<bool> _adoptEarlierCreate(OutboxRow row) async {
+  /// since ([base] is not null), the edit goes out as an UPDATE.
+  Future<bool> _adoptEarlierCreate(OutboxRow row, String? base) async {
     final lookup = serverLookupByUuid;
     if (lookup == null) return false;
-    final parentTable = await metaDao.tableNameFor(row.doctype);
-    final docs = await db.query(
-      parentTable,
-      columns: ['sync_attempts', 'push_base_payload'],
-      where: 'mobile_uuid = ?',
-      whereArgs: [row.mobileUuid],
-      limit: 1,
-    );
-    if (docs.isEmpty || (docs.first['sync_attempts'] as int? ?? 0) == 0) {
-      return false;
-    }
+    final doc = await _docColumns(row, const ['sync_attempts']);
+    if ((doc['sync_attempts'] as int? ?? 0) == 0) return false;
     final serverName = (await lookup(row.doctype, row.mobileUuid))?['name'];
     if (serverName is! String || serverName.isEmpty) return false;
 
-    final Map<String, dynamic> existing;
+    if (base != null) {
+      await _sendEditOfCreated(row, serverName, base);
+      return true;
+    }
+    final requeued = await _writeBack(
+      row,
+      await _fetchCreated(row, serverName),
+      // Re-queues only when a file is still waiting.
+      attachmentsDeferred: true,
+    );
+    if (requeued) _rerunRequested = true;
+    return true;
+  }
+
+  Future<Map<String, dynamic>> _fetchCreated(
+    OutboxRow row,
+    String serverName,
+  ) async {
     try {
-      existing = await serverFetcher(row.doctype, serverName);
+      return await serverFetcher(row.doctype, serverName);
     } catch (e) {
       // It exists, so it must not be created again. Try later.
       throw NetworkError(message: 'Could not read $serverName: $e');
     }
+  }
 
-    final base = docs.first['push_base_payload'] as String?;
-    if (base == null || base.isEmpty) {
-      final requeued = await _writeBack(
-        row,
-        existing,
-        // Re-queues only when a file is still waiting.
-        attachmentsDeferred: true,
-      );
-      if (requeued) _rerunRequested = true;
-      return true;
-    }
-
+  /// Sends an edit of a document that an earlier create put on the server as
+  /// [serverName]. It is merged like any other conflict, with [base] as what
+  /// that create sent.
+  Future<void> _sendEditOfCreated(
+    OutboxRow row,
+    String serverName,
+    String base,
+  ) async {
+    final parentTable = await metaDao.tableNameFor(row.doctype);
+    // Before the fetch: when that fails, the next push still knows that this
+    // is an edit, and of which document.
     await db.transaction((txn) async {
       await txn.update(
         parentTable,
         <String, Object?>{
           'server_name': serverName,
           'sync_op': OutboxOperation.update.wireName,
+          'push_base_payload': base,
         },
         where: 'mobile_uuid = ?',
         whereArgs: [row.mobileUuid],
@@ -635,12 +700,12 @@ class PushEngine {
         whereArgs: [row.id],
       );
     });
+    final existing = await _fetchCreated(row, serverName);
     await _autoMergeAndRetry(
       row,
       TimestampMismatchError(serverModified: existing['modified']?.toString()),
       fresh: existing,
     );
-    return true;
   }
 
   /// Builds payload and dispatches a single attempt with network-retry.
@@ -964,6 +1029,9 @@ class PushEngine {
       <String, Object?>{
         'sync_attempts': docRetryCount + 1,
         'last_attempt_at': DateTime.now().toUtc().millisecondsSinceEpoch,
+        // From here on the server may have what this create sends. A base from
+        // before it would make a value changed back look unchanged.
+        if (row.operation == OutboxOperation.insert) 'push_base_payload': null,
       },
       where: 'mobile_uuid = ?',
       whereArgs: [row.mobileUuid],
@@ -998,7 +1066,7 @@ class PushEngine {
             row.doctype,
             row.mobileUuid,
           );
-          if (existing != null) return existing;
+          if (existing != null) return asResolvedExisting(existing);
         }
         return await send(method, payload, docServerName);
       } on DuplicateEntryError catch (e) {
@@ -1043,18 +1111,22 @@ class PushEngine {
   ) async {
     if (err.existingName != null) {
       // L2 with existing name in the exception body.
-      return await serverFetcher(row.doctype, err.existingName!);
+      return asResolvedExisting(
+        await serverFetcher(row.doctype, err.existingName!),
+      );
     }
     if (decision.level == IdempotencyLevel.userSetNaming) {
       // L1: name == mobile_uuid by definition.
-      return await serverFetcher(row.doctype, row.mobileUuid);
+      return asResolvedExisting(
+        await serverFetcher(row.doctype, row.mobileUuid),
+      );
     }
     // Fallback: error didn't carry the name and we're not in L1. Try the
     // mobile_uuid lookup if the consumer wired it; otherwise re-raise so
     // the row goes to `failed` and the user can decide.
     if (serverLookupByUuid != null) {
       final existing = await serverLookupByUuid!(row.doctype, row.mobileUuid);
-      if (existing != null) return existing;
+      if (existing != null) return asResolvedExisting(existing);
     }
     throw err;
   }
