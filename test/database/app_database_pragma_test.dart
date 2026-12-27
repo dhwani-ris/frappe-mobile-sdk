@@ -53,6 +53,15 @@ void main() {
     expect(result.first.values.first, equals(268435456));
   });
 
+  test(
+    'settings passed to execute return no row, as Android requires',
+    () async {
+      for (final pragma in AppDatabase.pragmasWithoutResult) {
+        expect(await db.rawQuery(pragma), isEmpty, reason: pragma);
+      }
+    },
+  );
+
   test('_onConfigure sets temp_store=MEMORY (2)', () async {
     await AppDatabaseTestSeam.runOnConfigure(db);
     final result = await db.rawQuery('PRAGMA temp_store');
