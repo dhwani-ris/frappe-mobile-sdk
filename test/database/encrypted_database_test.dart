@@ -39,6 +39,17 @@ void main() {
       'created_at': 1,
     });
     await add('done');
+    // Stays in the table after its file has uploaded.
+    await db.insert('pending_attachments', {
+      'parent_doctype': 'Note',
+      'parent_uuid': 'u',
+      'parent_fieldname': 'photo',
+      'top_parent_uuid': 'u',
+      'top_parent_doctype': 'Note',
+      'local_path': '/gone.jpg',
+      'state': 'done',
+      'created_at': 1,
+    });
     for (var i = 0; i < pending; i++) {
       await add('pending');
     }
@@ -46,32 +57,48 @@ void main() {
     return path;
   }
 
-  group('databaseKey', () {
-    test('is made once and reused', () async {
-      const storage = FlutterSecureStorage();
-      final first = await databaseKey(storage, appName: 'app');
-      final second = await databaseKey(storage, appName: 'app');
-      expect(first, second);
+  // The FFI engine ignores the password, so any non-plain file stands in for
+  // an encrypted one: the resolver must decide before the engine opens it.
+  group('database key', () {
+    const storage = FlutterSecureStorage();
+    Future<DatabaseFactory> resolve([String app = 'app']) =>
+        encryptedDatabaseResolver(appName: app, delegate: databaseFactoryFfi)(
+          null,
+        );
+    Future<String> open(String app) async {
+      final factory = await resolve(app);
+      final db = await factory.openDatabase('${tmp.path}/$app.db');
+      await db.execute('CREATE TABLE IF NOT EXISTS t (x)');
+      await db.close();
+      return (factory as CipherDatabaseFactory).password;
+    }
+
+    test('is stored when the database is first opened, and reused', () async {
+      final first = await open('app');
       expect(first.length, greaterThanOrEqualTo(43)); // 32 bytes, base64url
       expect(await storage.read(key: databaseKeyName('app')), first);
+      final again = await resolve() as CipherDatabaseFactory;
+      expect(again.password, first);
     });
 
     test('is namespaced by app name', () async {
-      const storage = FlutterSecureStorage();
-      final a = await databaseKey(storage, appName: 'a');
-      final b = await databaseKey(storage, appName: 'b');
-      expect(a, isNot(b));
+      expect(await open('a'), isNot(await open('b')));
       expect(databaseKeyName(null), databaseKeyName(''));
     });
 
-    test('an existing key is returned unchanged', () async {
-      FlutterSecureStorage.setMockInitialValues({
-        databaseKeyName('app'): 'kept',
-      });
-      expect(
-        await databaseKey(const FlutterSecureStorage(), appName: 'app'),
-        'kept',
-      );
+    test('a lost key is reported, and the file and storage are left as they '
+        'are', () async {
+      final path = '${tmp.path}/app.db';
+      final bytes = List<int>.generate(4096, (i) => (i * 37) & 0xff);
+      File(path).writeAsBytesSync(bytes);
+      for (var attempt = 0; attempt < 2; attempt++) {
+        await expectLater(
+          (await resolve()).openDatabase(path),
+          throwsA(isA<DatabaseKeyMissingException>()),
+        );
+      }
+      expect(File(path).readAsBytesSync(), bytes);
+      expect(await storage.read(key: databaseKeyName('app')), isNull);
     });
   });
 
@@ -150,15 +177,15 @@ void main() {
   // not the encryption itself (that needs the SQLCipher native library).
   group('encryptedDatabaseResolver', () {
     test('returns a CipherDatabaseFactory keyed from secure storage', () async {
+      FlutterSecureStorage.setMockInitialValues({
+        databaseKeyName('app'): 'kept',
+      });
       final factory = await encryptedDatabaseResolver(
         appName: 'app',
         delegate: databaseFactoryFfi,
       )(null);
       expect(factory, isA<CipherDatabaseFactory>());
-      expect(
-        (factory as CipherDatabaseFactory).password,
-        await const FlutterSecureStorage().read(key: databaseKeyName('app')),
-      );
+      expect((factory as CipherDatabaseFactory).password, 'kept');
     });
 
     test('replaces a plain DB that has only done outbox rows', () async {

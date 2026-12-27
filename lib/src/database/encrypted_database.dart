@@ -27,22 +27,45 @@ String databaseKeyName(String? appName) {
   return 'frappe_mobile_sdk.db_key.$name';
 }
 
-/// Returns the database password for [appName], making it on first use.
+/// Thrown by `FrappeSDK.initialize` when an encrypted local database exists but
+/// its key is no longer in secure storage, for example after a device restore
+/// or an Android Keystore reset.
 ///
-/// The password is 32 random bytes (base64url) from [Random.secure], kept
-/// only in [storage] (Keychain on iOS, Keystore-backed on Android). Later
-/// calls return the same value.
-Future<String> databaseKey(
-  FlutterSecureStorage storage, {
-  String? appName,
-}) async {
-  final keyName = databaseKeyName(appName);
-  final existing = await storage.read(key: keyName);
-  if (existing != null && existing.isNotEmpty) return existing;
+/// The records in the file cannot be read again. The file is left in place and
+/// no new key is made, so the app can tell the user that unsynced records are
+/// lost before it deletes anything.
+class DatabaseKeyMissingException implements Exception {
+  final String path;
+  const DatabaseKeyMissingException(this.path);
+
+  @override
+  String toString() =>
+      'DatabaseKeyMissingException: the encrypted database at $path has no '
+      'key in secure storage, so its records cannot be read.';
+}
+
+/// A new database password: 32 random bytes (base64url) from [Random.secure].
+String _newDatabaseKey() {
   final rnd = Random.secure();
-  final key = base64UrlEncode(List<int>.generate(32, (_) => rnd.nextInt(256)));
+  return base64UrlEncode(List<int>.generate(32, (_) => rnd.nextInt(256)));
+}
+
+/// Stores the new [key] for the database at [path].
+///
+/// Refuses when a database is already there: it was encrypted with a key that
+/// is now gone, and a new one would only hide that.
+@visibleForTesting
+Future<void> storeNewDatabaseKey(
+  FlutterSecureStorage storage, {
+  required String keyName,
+  required String key,
+  required String path,
+}) async {
+  final file = File(path);
+  if (await file.exists() && await file.length() > 0) {
+    throw DatabaseKeyMissingException(path);
+  }
   await storage.write(key: keyName, value: key);
-  return key;
 }
 
 /// True when the file at [path] exists and starts with the plain SQLite
@@ -110,7 +133,8 @@ Future<int> _countUnsyncedInPlainDb(
     }
     if (tables.contains('pending_attachments')) {
       final r = await db.rawQuery(
-        'SELECT COUNT(*) AS c FROM pending_attachments',
+        // `done` rows stay in the table after their file has uploaded.
+        "SELECT COUNT(*) AS c FROM pending_attachments WHERE state != 'done'",
       );
       n += (r.first['c'] as int?) ?? 0;
     }
@@ -139,16 +163,29 @@ DatabaseFactoryResolver encryptedDatabaseResolver({
   cipher.DatabaseFactory? delegate,
 }) {
   return (_) async {
-    final password = await databaseKey(storage, appName: appName);
+    final keyName = databaseKeyName(appName);
+    final stored = await storage.read(key: keyName);
+    final hasKey = stored != null && stored.isNotEmpty;
+    final password = hasKey ? stored : _newDatabaseKey();
     final engine = delegate ?? cipher.databaseFactory;
     return CipherDatabaseFactory(
       password,
       delegate: engine,
-      beforeOpen: (path) => clearPlainDatabaseIfSafe(
-        path,
-        countUnsynced: (p) => _countUnsyncedInPlainDb(engine, p),
-        delete: (p) => _deleteWithSiblings(engine, p),
-      ),
+      beforeOpen: (path) async {
+        await clearPlainDatabaseIfSafe(
+          path,
+          countUnsynced: (p) => _countUnsyncedInPlainDb(engine, p),
+          delete: (p) => _deleteWithSiblings(engine, p),
+        );
+        if (!hasKey) {
+          await storeNewDatabaseKey(
+            storage,
+            keyName: keyName,
+            key: password,
+            path: path,
+          );
+        }
+      },
     );
   };
 }
