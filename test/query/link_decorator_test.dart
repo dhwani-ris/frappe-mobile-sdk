@@ -141,6 +141,20 @@ void main() {
     expect(out['item__display'], 'ITEM-1');
   });
 
+  test('a target that was never downloaded is not asked for', () async {
+    final soMeta = DocTypeMeta(
+      name: 'SO',
+      fields: [f('sold_by', 'Link', options: 'User')],
+    );
+    final out = await LinkDecorator.decorate(
+      db: db,
+      parentMeta: soMeta,
+      row: {'sold_by': 'ann@example.com'},
+      targetMetaResolver: (_) async => throw StateError('no network'),
+    );
+    expect(out['sold_by__display'], 'ann@example.com');
+  });
+
   test('Dynamic Link: target doctype read from sibling field', () async {
     final commentMeta = DocTypeMeta(
       name: 'Comment',
