@@ -20,33 +20,38 @@ class ResponseWriteback {
   /// Apply in a fresh `db.transaction(...)`. Use this when no surrounding
   /// transaction is active (tests, single-shot callers). PushEngine routes
   /// through [WriteQueue] in production, which calls [applyInTxn] directly.
-  static Future<void> apply({
+  static Future<bool> apply({
     required Database db,
     required OutboxRow row,
     required String parentTable,
     required Map<String, String> childTablesByFieldname,
     required Map<String, dynamic> response,
-  }) async {
-    await db.transaction((txn) async {
-      await applyInTxn(
-        txn: txn,
-        row: row,
-        parentTable: parentTable,
-        childTablesByFieldname: childTablesByFieldname,
-        response: response,
-      );
-    });
-  }
+    bool resendEdit = false,
+  }) => db.transaction(
+    (txn) => applyInTxn(
+      txn: txn,
+      row: row,
+      parentTable: parentTable,
+      childTablesByFieldname: childTablesByFieldname,
+      response: response,
+      resendEdit: resendEdit,
+    ),
+  );
 
   /// Apply using a caller-supplied transaction. PushEngine's WriteQueue
   /// path uses this so we don't nest `db.transaction(...)` (sqflite would
   /// deadlock).
-  static Future<void> applyInTxn({
+  ///
+  /// [resendEdit] says that the server answered a create with the document of an
+  /// earlier attempt, which lacks what the user has saved since. Returns true
+  /// when the row was re-queued to carry it.
+  static Future<bool> applyInTxn({
     required Transaction txn,
     required OutboxRow row,
     required String parentTable,
     required Map<String, String> childTablesByFieldname,
     required Map<String, dynamic> response,
+    bool resendEdit = false,
   }) async {
     // DELETE: server sends no body. Hard-delete the local mirror and outbox
     // row — the tombstone is no longer needed once the server confirms.
@@ -64,7 +69,7 @@ class ResponseWriteback {
         );
       }
       await txn.delete('outbox', where: 'id = ?', whereArgs: [row.id]);
-      return;
+      return false;
     }
 
     // Frappe usually returns the server-assigned id as `name`. Some
@@ -88,12 +93,11 @@ class ResponseWriteback {
     // handling".
     final more = await txn.rawQuery(
       '''
-      SELECT 1 FROM outbox
+      SELECT operation FROM outbox
        WHERE doctype = ?
          AND mobile_uuid = ?
          AND id != ?
          AND state IN (?, ?, ?, ?, ?)
-       LIMIT 1
       ''',
       [
         row.doctype,
@@ -106,7 +110,13 @@ class ResponseWriteback {
         OutboxState.conflict.wireName,
       ],
     );
-    final hasMore = more.isNotEmpty;
+    // A newer save already has its own row, which will carry the edit.
+    final requeueForEdit =
+        resendEdit &&
+        !more.any(
+          (r) => const {'INSERT', 'UPDATE', 'DELETE'}.contains(r['operation']),
+        );
+    final hasMore = more.isNotEmpty || requeueForEdit;
 
     // Frappe assigns `owner` / `creation` on insert and `modified_by` on every
     // save, and the push response is the first place a client legitimately
@@ -221,8 +231,24 @@ class ResponseWriteback {
       }
     }
 
+    if (requeueForEdit) {
+      await txn.update(
+        'outbox',
+        <String, Object?>{
+          'operation': OutboxOperation.update.wireName,
+          'state': OutboxState.pending.wireName,
+          'error_code': null,
+          'error_message': null,
+        },
+        where: 'id = ?',
+        whereArgs: [row.id],
+      );
+      return true;
+    }
+
     // Outbox holds only owed-to-server work (Invariant 2). Delete the
     // row outright instead of marking it `done`.
     await txn.delete('outbox', where: 'id = ?', whereArgs: [row.id]);
+    return false;
   }
 }
