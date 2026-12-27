@@ -19,6 +19,22 @@ class LoginScreenStyle {
   final Color? errorBackgroundColor;
   final TextStyle? errorTextStyle;
 
+  /// Title of the app bar. When null, "Frappe Login".
+  final String? title;
+
+  /// Set to false to leave out the app bar, for a full-page sign-in.
+  final bool showAppBar;
+
+  /// Shown above the fields in place of the default icon and heading, such as
+  /// the app's logo and name.
+  final Widget? header;
+
+  /// Shown below every sign-in method.
+  final Widget? footer;
+
+  /// Text of the password sign-in button. When null, "Login".
+  final String? loginLabel;
+
   const LoginScreenStyle({
     this.titleStyle,
     this.iconSize,
@@ -36,5 +52,10 @@ class LoginScreenStyle {
     this.padding,
     this.errorBackgroundColor,
     this.errorTextStyle,
+    this.title,
+    this.showAppBar = true,
+    this.header,
+    this.footer,
+    this.loginLabel,
   });
 }
