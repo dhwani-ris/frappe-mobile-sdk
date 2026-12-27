@@ -1,5 +1,6 @@
 import 'package:sqflite/sqflite.dart';
 
+import '../database/sqlite_utils.dart';
 import '../database/table_name.dart';
 import '../models/doc_type_meta.dart';
 import '../models/meta_resolver.dart';
@@ -93,9 +94,13 @@ class LinkDecorator {
 
     for (final entry in lookups.entries) {
       final targetDoctype = entry.key;
+      final targetTable = normalizeDoctypeTableName(targetDoctype);
+      // A doctype the app left out of the download (`skipLinkedDoctypes`) has
+      // no meta here either. Asking the server for it would fail offline, and
+      // take every row that links to it along.
+      if (!await sqliteTableExists(db, targetTable)) continue;
       final targetMeta = await targetMetaResolver(targetDoctype);
       final titleCol = targetMeta.titleField ?? 'server_name';
-      final targetTable = normalizeDoctypeTableName(targetDoctype);
 
       final isLocalSet = entry.value[true]!;
       final isServerSet = entry.value[false]!;

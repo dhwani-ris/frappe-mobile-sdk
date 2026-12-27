@@ -47,6 +47,50 @@ void main() {
       expect(result.childDoctypes, contains('Sales Order Item'));
     });
 
+    test(
+      'a skipped link target is not fetched, nor what it links to',
+      () async {
+        final cat = catalog();
+        final fetched = <String>[];
+        final result = await ClosureBuilder.build(
+          entryPoints: const ['Sales Order'],
+          metaFetcher: (dt) async {
+            fetched.add(dt);
+            return cat[dt]!;
+          },
+          skipLinkedDoctypes: const {'Customer'},
+        );
+
+        expect(fetched, ['Sales Order', 'Sales Order Item']);
+        expect(result.doctypes.toSet(), {'Sales Order', 'Sales Order Item'});
+        expect(
+          result.graph['Sales Order']!.outgoing.map((e) => e.targetDoctype),
+          ['Sales Order Item'],
+        );
+      },
+    );
+
+    test('entry points and child tables cannot be skipped', () async {
+      final cat = catalog();
+      final result = await ClosureBuilder.build(
+        entryPoints: const ['Sales Order', 'Customer'],
+        metaFetcher: (dt) async => cat[dt]!,
+        skipLinkedDoctypes: const {'Customer', 'Sales Order Item'},
+      );
+
+      expect(result.doctypes.toSet(), {
+        'Sales Order',
+        'Customer',
+        'Territory',
+        'Sales Order Item',
+      });
+      // The order in which records are sent still follows this Link.
+      expect(
+        result.graph['Sales Order']!.outgoing.map((e) => e.targetDoctype),
+        contains('Customer'),
+      );
+    });
+
     test('incoming edges populated', () async {
       final cat = catalog();
       final result = await ClosureBuilder.build(
