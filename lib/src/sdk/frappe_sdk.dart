@@ -78,6 +78,18 @@ class FrappeSDK {
   /// The SDK continues normally on the MethodChannel path regardless.
   final void Function(Object, StackTrace)? onFfiInitFailure;
 
+  /// Linked doctypes that are not downloaded for offline use.
+  ///
+  /// The offline download follows every Link field, and the Link fields of
+  /// what it finds. A single Link to `User` therefore also brings in `Role
+  /// Profile`, `Module Profile`, `User Type`, `DocType` and many more, and the
+  /// device asks for all of them again at each sync. List `User` here when no
+  /// form needs a user picker offline.
+  ///
+  /// The value of the Link field itself is still stored and sent. Doctypes of
+  /// the Mobile Configuration and child tables are always downloaded.
+  final Set<String> skipLinkedDoctypes;
+
   /// Rows per page for `PullEngine`. Default 500. Increase for servers with
   /// fast response times and large doctypes; decrease if requests time out.
   final int pullPageSize;
@@ -256,6 +268,7 @@ class FrappeSDK {
     this.sendDocumentsBeforeAttachments = false,
     this.onFfiInitFailure,
     this.onResolvedExisting,
+    this.skipLinkedDoctypes = const {},
     this.pullPageSize = 500,
     this.syncServicePageSize = 1000,
     this.listChildDocsPageSize = 1000,
@@ -285,6 +298,7 @@ class FrappeSDK {
     ),
     http.Client? httpClient,
     this.onResolvedExisting,
+    this.skipLinkedDoctypes = const {},
     this.pullPageSize = 500,
     this.syncServicePageSize = 1000,
     this.listChildDocsPageSize = 1000,
@@ -318,7 +332,11 @@ class FrappeSDK {
     // (e.g. getOrCreateMobileUuid, restoreSession) won't throw "not
     // initialized" if called from any production code path under test.
     _authService = AuthService.forTesting(_client!, database: database);
-    _metaService = MetaService(_client!, _database!);
+    _metaService = MetaService(
+      _client!,
+      _database!,
+      skipLinkedDoctypes: skipLinkedDoctypes,
+    );
     final testMetaService = _metaService!;
     final testMetaFn = testMetaService.getMeta;
     // `currentUserId` is read lazily, so it is safe that `_sessionUserService`
@@ -466,7 +484,11 @@ class FrappeSDK {
     _modeNotifier = OfflineModeNotifier(resolvedMode);
     _syncCompleteController = StreamController<void>.broadcast();
 
-    _metaService = MetaService(_client!, _database!);
+    _metaService = MetaService(
+      _client!,
+      _database!,
+      skipLinkedDoctypes: skipLinkedDoctypes,
+    );
     final rawDb = _database!.rawDatabase;
     // Create + restore the session user BEFORE building the sync engine: the
     // push-engine error-log capture holds onto this reference, so it must be

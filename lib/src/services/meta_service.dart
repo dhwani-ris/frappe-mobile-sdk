@@ -49,7 +49,15 @@ class MetaService {
   /// fields). Optional — when null, only this service's LRU is cleared.
   void Function(String doctype)? onMetaRefreshed;
 
-  MetaService(this._client, this._database);
+  /// Links to these doctypes are not followed by [closure].
+  /// See `FrappeSDK.skipLinkedDoctypes`.
+  final Set<String> skipLinkedDoctypes;
+
+  MetaService(
+    this._client,
+    this._database, {
+    this.skipLinkedDoctypes = const {},
+  });
 
   void _putInCache(String doctype, DocTypeMeta meta) {
     if (_metaCache.containsKey(doctype)) {
@@ -801,6 +809,7 @@ class MetaService {
     return ClosureBuilder.build(
       entryPoints: entryPoints,
       metaFetcher: metaFetcher ?? (dt) => getMeta(dt),
+      skipLinkedDoctypes: skipLinkedDoctypes,
     );
   }
 

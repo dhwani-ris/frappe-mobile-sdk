@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Opening the local database no longer depends on `execute` accepting a statement that returns a row.** `PRAGMA mmap_size` answers with the new size. SQLCipher on Android refuses such a statement in `execute`, so an app that opened its database encrypted could not start. It is now sent as a query.
+- **`FrappeSDK(skipLinkedDoctypes: {'User'})`** stops the offline download at the listed doctypes. One Link to `User` otherwise brings in dozens of framework doctypes, and each sync asks for them again. Nothing is skipped by default.
 
 ### Changed
 
