@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`FrappeSDK(skipLinkedDoctypes: {'User'})`** stops the offline download at the listed doctypes. One Link to `User` otherwise brings in dozens of framework doctypes, and each sync asks for them again. Nothing is skipped by default.
+
 ### Changed
 
 - **Online-first Link pickers search the server, so every record of a large target is reachable.**

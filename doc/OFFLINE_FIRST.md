@@ -267,6 +267,16 @@ final result = await ClosureBuilder.build(
 // result.childDoctypes — child-only doctypes (ride along with parents)
 ```
 
+### Leaving linked doctypes out
+
+The closure follows every Link, and the Links of what it finds. One Link to `User` is enough to bring in `Role Profile`, `User Type`, `DocType` and dozens of other framework doctypes. The device then asks for each of them at every sync, and most users are refused.
+
+```dart
+FrappeSDK(baseUrl: url, skipLinkedDoctypes: const {'User'});
+```
+
+The value in the Link field is still stored and sent. Only the linked records are missing on the device, so a picker for that field is empty offline. Entry points and child tables cannot be left out.
+
 ---
 
 ## Attachments
