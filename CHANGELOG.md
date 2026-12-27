@@ -66,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Opening the local database no longer depends on `execute` accepting a statement that returns a row.** `PRAGMA mmap_size` answers with the new size. SQLCipher on Android refuses such a statement in `execute`, so an app that opened its database encrypted could not start. It is now sent as a query.
 - **`FrappeSDK(skipLinkedDoctypes: {'User'})`** stops the offline download at the listed doctypes. One Link to `User` otherwise brings in dozens of framework doctypes, and each sync asks for them again. Nothing is skipped by default.
+- **An app can put its own name and logo on the login screen.** `LoginScreenStyle` takes `header`, `footer`, `title`, `loginLabel` and `showAppBar`. Without them the screen looks as before.
 
 ### Changed
 

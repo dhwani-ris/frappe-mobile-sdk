@@ -484,7 +484,7 @@ class _LoginScreenState extends State<LoginScreen> {
         (_enableMobileLogin && _hasMobileOtpCallbacks);
     if (!hasAnyLogin) {
       return Scaffold(
-        appBar: AppBar(title: Text(sdkTr('Frappe Login'))),
+        appBar: _appBar(),
         body: Center(
           child: Padding(
             padding: const EdgeInsets.all(24.0),
@@ -508,7 +508,7 @@ class _LoginScreenState extends State<LoginScreen> {
         (_enableMobileLogin && _hasMobileOtpCallbacks || _enableOAuth);
 
     return Scaffold(
-      appBar: AppBar(title: Text(sdkTr('Frappe Login'))),
+      appBar: _appBar(),
       body: Center(
         child: SingleChildScrollView(
           padding: padding,
@@ -518,22 +518,26 @@ class _LoginScreenState extends State<LoginScreen> {
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Icon(
-                  Icons.login,
-                  size: style?.iconSize ?? 80,
-                  color: style?.iconColor ?? Colors.blue,
-                ),
-                const SizedBox(height: 32),
-                Text(
-                  sdkTr('Login to Frappe'),
-                  textAlign: TextAlign.center,
-                  style:
-                      style?.titleStyle ??
-                      const TextStyle(
-                        fontSize: 24,
-                        fontWeight: FontWeight.bold,
-                      ),
-                ),
+                if (style?.header case final header?)
+                  header
+                else ...[
+                  Icon(
+                    Icons.login,
+                    size: style?.iconSize ?? 80,
+                    color: style?.iconColor ?? Colors.blue,
+                  ),
+                  const SizedBox(height: 32),
+                  Text(
+                    sdkTr('Login to Frappe'),
+                    textAlign: TextAlign.center,
+                    style:
+                        style?.titleStyle ??
+                        const TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.bold,
+                        ),
+                  ),
+                ],
                 const SizedBox(height: 32),
                 if (_showBaseUrlInput)
                   TextFormField(
@@ -613,7 +617,7 @@ class _LoginScreenState extends State<LoginScreen> {
                               width: 20,
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
-                          : Text(sdkTr('Login')),
+                          : Text(style?.loginLabel ?? sdkTr('Login')),
                     ),
                   ),
                 ],
@@ -827,11 +831,21 @@ class _LoginScreenState extends State<LoginScreen> {
                       ),
                     ),
                   ),
+                if (style?.footer case final footer?) ...[
+                  const SizedBox(height: 32),
+                  footer,
+                ],
               ],
             ),
           ),
         ),
       ),
     );
+  }
+
+  PreferredSizeWidget? _appBar() {
+    final style = widget.style;
+    if (style?.showAppBar == false) return null;
+    return AppBar(title: Text(style?.title ?? sdkTr('Frappe Login')));
   }
 }
