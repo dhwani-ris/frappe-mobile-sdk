@@ -178,6 +178,11 @@ class RestHelper {
     return _request('POST', endpoint, body: body, timeout: timeout);
   }
 
+  /// Sends a read as a POST, for one whose parameters do not fit in a URL. It
+  /// changes nothing on the server, so it is tried again like a GET.
+  Future<dynamic> postRead(String endpoint, {dynamic body}) =>
+      _request('POST', endpoint, body: body, isRead: true);
+
   /// Performs a POST request without auth headers.
   Future<dynamic> postPublic(
     String endpoint, {
@@ -211,7 +216,9 @@ class RestHelper {
     bool includeAuth = true,
     Duration? timeout,
     int? maxRetries,
+    bool? isRead,
   }) async {
+    final canRepeat = isRead ?? method == 'GET';
     var uri = Uri.parse('$baseUrl$endpoint');
     if (queryParams != null) {
       uri = uri.replace(
@@ -315,7 +322,7 @@ class RestHelper {
         }
         rethrow;
       } on SocketException catch (e) {
-        if (method == 'GET' && attempts < effectiveMaxAttempts - 1) {
+        if (canRepeat && attempts < effectiveMaxAttempts - 1) {
           attempts++;
           await Future.delayed(retryBackoffDelay(attempts));
           continue;
@@ -328,7 +335,7 @@ class RestHelper {
         }
         throw NetworkException('No internet connection');
       } on TimeoutException {
-        if (method == 'GET' && attempts < effectiveMaxAttempts - 1) {
+        if (canRepeat && attempts < effectiveMaxAttempts - 1) {
           attempts++;
           await Future.delayed(retryBackoffDelay(attempts));
           continue;

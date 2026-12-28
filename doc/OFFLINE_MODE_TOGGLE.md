@@ -128,7 +128,8 @@ await sdk.offlineTransition.forceExit();
 
 In online mode:
 - Reads route through `UnifiedResolver._onlinePassthrough` and call
-  `frappe.client.get_list` directly.
+  `frappe.client.get_list` directly. A query string over 2,048
+  characters is sent as a POST, because some CDNs refuse a longer URL.
 - Writes call `client.document.createDocument` / `updateDocument` /
   `deleteDocument` directly. Failures propagate to the caller — the
   consumer's UI handles them (no offline retry queue exists).

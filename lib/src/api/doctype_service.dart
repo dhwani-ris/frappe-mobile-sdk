@@ -160,6 +160,22 @@ class DoctypeService {
     }
   }
 
+  /// The longest query string sent in a URL. Some CDNs refuse a longer one with
+  /// a 403, which looks like a missing permission.
+  static const _maxQueryLength = 2048;
+
+  /// Sends a read as a GET, or as a POST when [params] are too long for a URL,
+  /// for example with many fields or a filter on many names.
+  Future<dynamic> _read(String endpoint, Map<String, dynamic> params) {
+    final query = Uri(
+      queryParameters: params.map((k, v) => MapEntry(k, '$v')),
+    ).query;
+    return query.length <= _maxQueryLength
+        ? _restHelper.get(endpoint, queryParams: params)
+        : _restHelper.postRead(endpoint, body: params);
+  }
+
+  /// Reads a page of [doctype] with `frappe.client.get_list`.
   Future<List<dynamic>> list(
     String doctype, {
     List<String>? fields,
@@ -217,9 +233,9 @@ class DoctypeService {
     }
     if (orderBy != null) methodParams['order_by'] = orderBy;
 
-    final response = await _restHelper.get(
+    final response = await _read(
       '/api/method/frappe.client.get_list',
-      queryParams: methodParams,
+      methodParams,
     );
 
     if (response is Map<String, dynamic> && response.containsKey('message')) {
@@ -245,9 +261,9 @@ class DoctypeService {
     if (filters != null && filters.isNotEmpty) {
       methodParams['filters'] = jsonEncode(filters);
     }
-    final response = await _restHelper.get(
+    final response = await _read(
       '/api/method/frappe.client.get_count',
-      queryParams: methodParams,
+      methodParams,
     );
     if (response is Map<String, dynamic>) {
       final message = response['message'];
