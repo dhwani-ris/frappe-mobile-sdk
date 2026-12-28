@@ -16,7 +16,7 @@ Nothing was removed, and no signature changed in a way that stops an app from co
 - `preserveChildIdentity` returns every value of the old row with the submitted ones on top. If your app has its own row form, submit a field that the user cleared as `null` or `''`; leaving it out keeps the old value.
 - A child row in a push carries the server's `name`. A `payloadTransformer` that builds child rows itself should keep it.
 - A Data field with the option Email, Phone, Name or URL refuses what Frappe refuses.
-- In online mode, a `FormScreen` with a `syncService` says "Saved successfully" after a save, as one without it does. It said "Document saved successfully". Check this if your app translates the text or looks for it in a test.
+- In online mode, a `FormScreen` with an `api` and a `syncService` says "Saved successfully" after a save, as one without a `syncService` does. It said "Document saved successfully". Check this if your app translates the text or looks for it in a test.
 
 ### Added
 
@@ -67,7 +67,7 @@ Nothing was removed, and no signature changed in a way that stops an app from co
 - **Editing a child row emptied the values that the row's form does not show.** They are kept, as Desk does. ([#166])
 - **A read-only child row could not be scrolled, and its attachments could not be opened.** ([#192])
 - **Deleting a record whose create got no answer left it on the server.** The delete now looks the record up first and deletes it there. When the server does not have it, nothing is sent, and the create is not tried again. When the server refuses to say, the delete stays in the queue with the reason.
-- **A record that was deleted and saved again before the next push was deleted on the server, and the save was lost.** The save now takes back a delete that still waits.
+- **A record that was deleted and saved again before the next push was deleted on the server, and the save was lost.** The save now takes back a delete that still waits, or that was on its way and failed. When the delete had already reached the server, the record is created again. Files that waited for their upload go with the delete, so the user has to pick them again.
 - **"Discard local edits" in a sync conflict did nothing.** `ConflictAction.pullAndOverwriteLocal` fetched the server's copy but did not store it, because the record still counted as edited. The server's copy now replaces the edit and the files queued with it. When the device cannot store that copy, the edit and its files stay.
 - **Deleting a record that the server no longer has stayed in the queue for ever.** It now counts as done. ([#184])
 - **A record edited and submitted offline could be submitted without the edit.** When the edit was refused or got no answer, the submit still went, the server submitted its old copy, and the edit could never be saved. A submit or cancel now waits until the save before it has arrived. A submit that waits is dropped when the user deletes the record or takes the server's copy.
@@ -84,7 +84,7 @@ Nothing was removed, and no signature changed in a way that stops an app from co
   - When the answer to a create was lost, the next save was told that the record exists and showed "Saved successfully", but what the user had changed since was not sent. It is now sent as an update. When the user has changed nothing on the same open screen, no update is sent, because a user may be allowed to create a record but not to change it. After a restart the form cannot tell what the user changed, so it sends each value that differs from the server's.
   - A second save on the same open screen was refused when the record had a `modified`, and without one it did not clear a field that the first save had filled. The form now builds on the document that the server returned to the first save, and does not send back a value that the server has changed.
   - When the host showed another document in the same `FormScreen` before the server had answered, the answer was stored as that document.
-  - A `FormScreen` with a `syncService`, such as the one that `FrappeFormRenderer.navigateToForm` opens, had both problems too, because it saved in another way. It now saves like one without. As before, such a save leaves a submittable record a draft and keeps no copy on the device.
+  - A `FormScreen` with a `syncService`, such as the one that `FrappeFormRenderer.navigateToForm` opens, had the first two problems too, because it saved in another way. It now saves like one without. As before, such a save leaves a submittable record a draft and keeps no copy on the device.
   - A row added to a child table was sent without its server name by the next save on the same screen, so the server deleted the row and made a new one.
   - A save counted as failed when the server had stored the record but the device could not store its copy.
   - A record is read-only on the screen once the save has submitted it.
