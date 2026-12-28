@@ -16,6 +16,7 @@ Nothing was removed, and no signature changed in a way that stops an app from co
 - `preserveChildIdentity` returns every value of the old row with the submitted ones on top. If your app has its own row form, submit a field that the user cleared as `null` or `''`; leaving it out keeps the old value.
 - A child row in a push carries the server's `name`. A `payloadTransformer` that builds child rows itself should keep it.
 - A Data field with the option Email, Phone, Name or URL refuses what Frappe refuses.
+- A form has its own copy of the child rows, and after a save `FormScreen` builds on what it saved. If your app changes `document.data` in place while the form is open, pass a new `Document` or return the change from `onFieldChange`.
 - In online mode, a `FormScreen` with an `api` and a `syncService` says "Saved successfully" after a save, as one without a `syncService` does. It said "Document saved successfully". Check this if your app translates the text or looks for it in a test.
 
 ### Added
