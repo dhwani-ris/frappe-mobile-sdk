@@ -487,10 +487,11 @@ class PushEngine {
   /// DELETE queued behind it. A SUBMIT or CANCEL behind it does wait
   /// ([_requireSaveSentBefore]).
   Future<void> _processChain(List<OutboxRow> chain) async {
-    for (final (i, r) in chain.indexed) {
-      // An earlier row of the chain may have changed this one: a second INSERT
-      // for a document that now exists has become an UPDATE.
-      final row = i == 0 ? r : await outboxDao.findById(r.id);
+    for (final r in chain) {
+      // Read again: an earlier row of the chain may have changed this one, so
+      // that a second INSERT for a document that now exists has become an
+      // UPDATE. And while it waited for its turn, a save may have dropped it.
+      final row = await outboxDao.findById(r.id);
       if (row != null) await _process(row);
     }
   }

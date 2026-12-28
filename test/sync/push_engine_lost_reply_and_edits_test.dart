@@ -882,6 +882,31 @@ void main() {
     },
   );
 
+  test('a record saved again while its delete waits for its turn in a push is '
+      'not deleted', () async {
+    final uuids = [
+      for (final title in ['A', 'B', 'C', 'D']) await save({'title': title}),
+    ];
+    await engine().runOnce();
+    for (final uuid in uuids.take(3)) {
+      await save({'mobile_uuid': uuid, 'title': 'edited'});
+    }
+    await repo.deleteDocument(doctype: 'Visit', mobileUuid: uuids.last);
+    final names = server.docs.keys.toSet();
+    server
+      ..methods.clear()
+      ..onSend = () async {
+        server.onSend = null;
+        await save({'mobile_uuid': uuids.last, 'title': 'D2'});
+      };
+    await engine().runOnce();
+    await engine().runOnce();
+    expect(server.methods.toSet(), {'PUT'});
+    expect(server.docs.keys.toSet(), names);
+    expect((await local(uuids.last))['title'], 'D2');
+    expect(await outbox(), isEmpty);
+  });
+
   test('a record deleted while its create fails is not created later, also '
       'when the server cannot be asked at first', () async {
     final uuid = await save({'title': 'A'});
