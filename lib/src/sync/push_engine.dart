@@ -460,6 +460,10 @@ class PushEngine {
     try {
       await _requireSaveSentBefore(row);
       row = await _asUpdateIfCreated(row);
+      if (row.operation == OutboxOperation.delete && !await _isOnServer(row)) {
+        await _writeBack(row, const {}, attachmentsDeferred: false);
+        return;
+      }
       // Read before the attempt, which clears it.
       final base = row.operation == OutboxOperation.insert
           ? await _baseOfEditSinceAttempt(row)
@@ -600,6 +604,33 @@ class PushEngine {
       whereArgs: [row.id],
     );
     return (await outboxDao.findById(row.id)) ?? row;
+  }
+
+  /// Finds the document that a DELETE is for when its create got no reply.
+  /// False when the server does not have it: there is nothing to delete then.
+  Future<bool> _isOnServer(OutboxRow row) async {
+    final lookup = serverLookupByUuid;
+    if (lookup == null) return true;
+    final known = (await _docColumns(row, const [
+      'server_name',
+    ]))['server_name'];
+    if (known is String && known.isNotEmpty) return true;
+
+    final serverName = (await lookup(row.doctype, row.mobileUuid))?['name'];
+    // A create that was on its way when the user deleted the document, and
+    // failed, must not be sent again.
+    await outboxDao.cancelWaitingCreate(
+      doctype: row.doctype,
+      mobileUuid: row.mobileUuid,
+    );
+    if (serverName is! String || serverName.isEmpty) return false;
+    await db.update(
+      await metaDao.tableNameFor(row.doctype),
+      <String, Object?>{'server_name': serverName},
+      where: 'mobile_uuid = ?',
+      whereArgs: [row.mobileUuid],
+    );
+    return true;
   }
 
   /// What the last attempt to create [row]'s document sent, if the user has

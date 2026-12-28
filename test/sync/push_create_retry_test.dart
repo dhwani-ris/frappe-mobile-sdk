@@ -379,4 +379,91 @@ void main() {
       expect(await fx.outboxRows(), hasLength(1));
     });
   });
+
+  group('deleting a record whose create got no reply', () {
+    Future<String> createWithoutReply({required bool arrived}) async {
+      fx.onSend = (_, payload, _) async {
+        if (arrived) store(payload);
+        throw TimeoutError(message: 'no reply');
+      };
+      final uuid = await save('first');
+      await fx.engine.runOnce();
+      fx.calls.clear();
+      fx.onSend = (_, _, _) async {
+        stored = null;
+        return {};
+      };
+      return uuid;
+    }
+
+    Future<void> expectGone() async {
+      expect(await fx.outboxRows(), isEmpty);
+      expect(await fx.db.rawDatabase.query('docs__visit'), isEmpty);
+    }
+
+    test('deletes it on the server when it had arrived', () async {
+      final uuid = await createWithoutReply(arrived: true);
+      await fx.repo.deleteDocument(doctype: 'Visit', mobileUuid: uuid);
+      await fx.newEngine().runOnce();
+
+      expect([for (final c in fx.calls) (c.$1, c.$3)], [('DELETE', 'V-1')]);
+      expect(stored, isNull);
+      await expectGone();
+    });
+
+    test('sends nothing when it had not arrived', () async {
+      final uuid = await createWithoutReply(arrived: false);
+      await fx.repo.deleteDocument(doctype: 'Visit', mobileUuid: uuid);
+      await fx.engine.runOnce();
+
+      expect(fx.calls, isEmpty);
+      await expectGone();
+    });
+
+    test('waits when the server cannot be asked', () async {
+      final uuid = await createWithoutReply(arrived: true);
+      await fx.repo.deleteDocument(doctype: 'Visit', mobileUuid: uuid);
+      final lookup = fx.lookupByUuid;
+      fx.lookupByUuid = (_, _) async => throw NetworkError(message: 'offline');
+      await fx.engine.runOnce();
+
+      expect(fx.calls, isEmpty);
+      final row = (await fx.outboxRows()).single;
+      expect(row.operation, OutboxOperation.delete);
+      fx.lookupByUuid = lookup;
+      await fx.engine.runOnce();
+      expect(stored, isNull);
+      await expectGone();
+    });
+
+    test('works when it is deleted while the create is on its way', () async {
+      final reply = Completer<void>();
+      fx.onSend = (method, payload, _) async {
+        if (method == 'DELETE') {
+          stored = null;
+          return {};
+        }
+        await reply.future;
+        throw ServerRejection(status: 417, rawBody: '{}');
+      };
+      final uuid = await save('first');
+      final push = fx.engine.runOnce();
+      while (fx.calls.isEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      await fx.repo.deleteDocument(doctype: 'Visit', mobileUuid: uuid);
+      reply.complete();
+      await push;
+      await fx.engine.runOnce();
+
+      expect(fx.calls.map((c) => c.$1), ['POST']);
+      await expectGone();
+    });
+
+    test('a record that was never sent leaves the device at once', () async {
+      final uuid = await save('first');
+      await fx.repo.deleteDocument(doctype: 'Visit', mobileUuid: uuid);
+      await expectGone();
+    });
+  });
 }

@@ -220,6 +220,8 @@ Future<Map<String, dynamic>?> lookupByMobileUuid(
   } catch (e, st) {
     sdkLog('lookupByMobileUuid($doctype/$mobileUuid) failed — $e\n$st');
     if (e is NetworkException ||
+        // The login has expired. After the next one it can be asked again.
+        e is AuthException && e.statusCode == 401 ||
         e is FrappeException && isGatewayStatus(e.statusCode)) {
       throw NetworkError(message: '$e');
     }

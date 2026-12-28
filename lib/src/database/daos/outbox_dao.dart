@@ -71,11 +71,16 @@ class OutboxDao {
   /// `conflict`, `paused` (the "collapsable" buckets). `in_flight` and
   /// `done` are never touched — a save during an in-flight push always
   /// inserts a fresh follow-up row.
+  ///
+  /// [mayBeOnServer] matters for a DELETE that finds a queued INSERT: true
+  /// when that INSERT was attempted before, so the document may be on the
+  /// server although no reply came. The DELETE is then queued too.
   Future<RecordSaveResult> recordSave({
     required String doctype,
     required String mobileUuid,
     required OutboxOperation operation,
     DateTime? createdAt,
+    bool mayBeOnServer = false,
   }) async {
     // recordSave reads existing outbox rows and conditionally writes
     // INSERT/DELETE updates. The collapse rules only hold if the read
@@ -105,7 +110,7 @@ class OutboxDao {
       // would submit the server's copy, which then cannot be deleted. A
       // waiting CANCEL stays, a submitted document needs it first.
       final hasInsert = existing.any((r) => r['operation'] == 'INSERT');
-      if (hasInsert) {
+      if (hasInsert && !mayBeOnServer) {
         await _db.delete(
           'outbox',
           where: _collapsableWhereClause,
@@ -114,6 +119,7 @@ class OutboxDao {
         return RecordSaveResult.cancelledLocally;
       }
       await _cancelWaiting(doctype, mobileUuid, const [
+        OutboxOperation.insert,
         OutboxOperation.update,
         OutboxOperation.submit,
       ]);
@@ -208,6 +214,12 @@ class OutboxDao {
     OutboxOperation.submit,
     OutboxOperation.cancel,
   ]);
+
+  /// Cancels a queued create of a document that the user has deleted since.
+  Future<void> cancelWaitingCreate({
+    required String doctype,
+    required String mobileUuid,
+  }) => _cancelWaiting(doctype, mobileUuid, const [OutboxOperation.insert]);
 
   Future<void> _cancelWaiting(
     String doctype,

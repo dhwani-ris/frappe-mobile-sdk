@@ -863,13 +863,14 @@ class OfflineRepository {
     final parentMeta = await _loadMeta(doctype);
 
     await _database.rawDatabase.transaction((txn) async {
+      final tableName = normalizeDoctypeTableName(doctype);
       final result = await OutboxDao(txn).recordSave(
         doctype: doctype,
         mobileUuid: mobileUuid,
         operation: OutboxOperation.delete,
+        mayBeOnServer: await _createWasAttempted(txn, tableName, mobileUuid),
       );
 
-      final tableName = normalizeDoctypeTableName(doctype);
       if (result == RecordSaveResult.cancelledLocally) {
         // Pending INSERT cancelled; server never knew about this doc.
         // Any queued attachments are orphans — without this cleanup the
@@ -949,6 +950,28 @@ class OfflineRepository {
         );
       }
     });
+  }
+
+  /// True when a push of this document was started. The server may then have
+  /// it, also when the create ended with an error or without a reply.
+  Future<bool> _createWasAttempted(
+    Transaction txn,
+    String tableName,
+    String mobileUuid,
+  ) async {
+    try {
+      final rows = await txn.query(
+        tableName,
+        columns: ['sync_attempts'],
+        where: 'mobile_uuid = ?',
+        whereArgs: [mobileUuid],
+        limit: 1,
+      );
+      return rows.isNotEmpty && (rows.first['sync_attempts'] as int? ?? 0) > 0;
+    } on DatabaseException catch (e) {
+      if (!_isBenignSchemaAbsence(e)) rethrow;
+      return false;
+    }
   }
 
   /// Applies a server-pulled snapshot via PullApply (which respects

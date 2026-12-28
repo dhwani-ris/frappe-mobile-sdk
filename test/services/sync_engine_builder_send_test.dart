@@ -99,6 +99,13 @@ void main() {
       headers: const {'content-type': 'application/json'},
     );
 
+    test('an expired login is not "none"', () async {
+      await expectLater(
+        lookUp((_) async => json(401, '{"exc_type":"AuthenticationError"}')),
+        throwsA(isA<NetworkError>()),
+      );
+    });
+
     test('found', () async {
       final found = await lookUp(
         (_) async => json(200, '{"message":[{"name":"C-1"}]}'),
