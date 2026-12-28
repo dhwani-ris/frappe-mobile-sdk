@@ -357,6 +357,9 @@ class LocalWriter {
       'creation': audit.creation,
       'modified_by': audit.modifiedBy,
       'local_modified': nowMs,
+      // Kept for the push engine: an attempt whose answer never came may have
+      // reached the server with the version before this one.
+      'last_attempt_at': ?await _lastAttemptAt(txn, parentTable, mobileUuid),
       'push_base_payload': ?pushBasePayload,
     };
 
@@ -493,6 +496,21 @@ class LocalWriter {
         );
       }
     }
+  }
+
+  static Future<Object?> _lastAttemptAt(
+    Transaction txn,
+    String parentTable,
+    String mobileUuid,
+  ) async {
+    final rows = await txn.query(
+      parentTable,
+      columns: ['last_attempt_at'],
+      where: 'mobile_uuid = ?',
+      whereArgs: [mobileUuid],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first['last_attempt_at'];
   }
 
   /// Resolves Frappe's audit trio for a PARENT row. PARENT ONLY — child

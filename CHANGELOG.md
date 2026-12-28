@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **An edit is no longer lost when it is saved while the first version of the document is being sent.** The second save went to the server as another create, got the first version back as its answer, and was marked as synced. It now goes as an update. The same holds for a document edited after an attempt whose answer never arrived.
+
 ### Changed
 
 - **Online-first Link pickers search the server, so every record of a large target is reachable.**
