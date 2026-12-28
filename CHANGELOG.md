@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Two files with the same name no longer get mixed up when they are uploaded at once.** Frappe buffers an upload in one file per user and file name, so two at the same time failed with a 500, or a record could get the other file. Uploads with the same name now wait for each other.
+
 ### Changed
 
 - **Online-first Link pickers search the server, so every record of a large target is reachable.**
