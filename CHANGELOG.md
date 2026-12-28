@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading from 2.0.0-beta.5
+
+Nothing was removed, and no signature changed in a way that stops an app from compiling. These behave differently; the sections below have the details:
+
+- `OfflineRepository.getDirtyDocuments()`, `SyncService.getSyncStats()` and `UnifiedResolver.count()` throw when the local database cannot be read. They used to return nothing or 0.
+- `WorkflowService.applyWorkflow` returns the document itself. If your app reads `result['message']`, read `result`.
+- `preserveChildIdentity` returns every value of the old row with the submitted ones on top. If your app has its own row form, submit a field that the user cleared as `null` or `''`; leaving it out keeps the old value.
+- A child row in a push carries the server's `name`. A `payloadTransformer` that builds child rows itself should keep it.
+- A Data field with the option Email, Phone, Name or URL refuses what Frappe refuses.
+
 ### Added
 
 - **`FormScreen.roundNumbersOnSave`, `DocumentListScreen.sessionUser` and `DocumentListScreen.roundNumbersOnSave`, and a `roundNumbersOnSave` argument on `FrappeFormRenderer.renderForm` / `navigateToForm`.** All default to off / null, so nothing changes unless a host passes them.
@@ -48,16 +58,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A field added to a child table on the server never reached the device.** Child table definitions came with their form but were not stored, so the device kept the first copy for ever and dropped the new field when it pulled. They are now stored with the form, and the local table gets the new columns. A device that was set up by an older version fetches its forms once more to catch up. Records that are already on the device show the new field after they are pulled again. ([#181])
 - **`MetaService.ensureUpToDate` reported a new field but did not add its column**, so the next pull or save of that doctype failed. ([#146])
 - A new field whose name is an SQL keyword, such as `order` or `group`, could not be added to an existing local table.
-- **An edit made while the record's first push was running was lost.** It was queued as a second create, answered with the existing record and dropped. It is now sent as an update, also when an older version of the SDK left it in the queue. The same holds for a record edited after an attempt whose answer never arrived. ([#167])
+- **An edit made while the record's first push was running was lost.** It was queued as a second create, answered with the existing record and dropped. It is now sent as an update, also when an older version of the SDK left it in the queue. The same holds for a record edited after an attempt whose answer never arrived, and for one saved at the moment a push of it finishes. ([#167])
 - **A create whose answer was lost could be parked as refused, or make a second record.** Before it sends a create again, the push asks the server whether the record is already there. If the user has corrected the record since, the correction is sent as an update. `CreateIdempotencyGuard` treats `UniqueValidationError` the same way. ([#169], and the offline half of [#170])
 - **An update wrote empty values over fields that the device had never received**, and an empty table deleted every row of that table on the server. Such fields are now left out. ([#175])
 - **Tree doctypes:** a push no longer sends `lft`, `rgt` and `old_parent`, which could put old tree positions back on the server. ([#176])
 - **Child rows could change their order on the server**, because rows were numbered from 0 and Frappe gives the first two the same position.
 - **Editing a child row emptied the values that the row's form does not show.** They are kept, as Desk does. ([#166])
 - **A read-only child row could not be scrolled, and its attachments could not be opened.** ([#192])
+- **Deleting a record whose create got no answer left it on the server.** The delete now looks the record up first and deletes it there. When the server does not have it, nothing is sent.
+- **"Discard local edits" in a sync conflict did nothing.** `ConflictAction.pullAndOverwriteLocal` fetched the server's copy but did not store it, because the record still counted as edited. The server's copy now replaces the edit and the files queued with it.
 - **Deleting a record that the server no longer has stayed in the queue for ever.** It now counts as done. ([#184])
 - **A record edited and submitted offline could be submitted without the edit.** When the edit was refused or got no answer, the submit still went, the server submitted its old copy, and the edit could never be saved. A submit or cancel now waits until the save before it has arrived. A submit that waits is dropped when the user deletes the record or takes the server's copy.
-- **A record submitted offline whose create the server refused could not be corrected in `FormScreen`.** It was read-only. It can be edited again until the server has it. A record that the server already has stays read-only, because the device cannot tell whether it was submitted there.
+- **A record submitted offline whose create the server refused could not be corrected in `FormScreen`.** It was read-only. It can now be edited for as long as the create is refused. A record that the server already has stays read-only, because the device cannot tell whether it was submitted there.
 - **A file the server refused stopped the files after it from uploading.** They now upload, and files that failed before are tried last.
 - **A removed child row whose file was still queued held the document back for ever**, although no row used the file. The file now leaves the queue with its row.
 - **A workflow action in `FormScreen` could empty the document.** The form saved the server's reply with its `{"message": ...}` envelope, so every field was blank. In offline mode the next sync sent the blanks to the server. In online mode the form tried to create a second document.
@@ -65,8 +77,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The form stores the returned document as synced and does not send it again. An action that cancels a document no longer ends with an error. ([#182], except for a document with an unsent edit: the server's copy still replaces the edit and is sent.)
   - When the reply is not this document, the form shows an error and leaves the local copy as it is.
   - An edit saved after the action builds on the returned document, not on the one from before it.
+- **Saving again in `FormScreen` in online mode could lose the edit or fail.**
+  - When the answer to a create was lost, the next save was told that the record exists and showed "Saved successfully", but what the user had changed since was not sent. It is now sent as an update. A save without a change sends nothing, because a user may be allowed to create a record but not to change it.
+  - A second save on the same open screen was refused when the record had a `modified`, and without one it did not clear a field that the first save had filled. The form now builds on the document that the server returned to the first save, and does not send back a value that the server has changed.
+  - A record is read-only on the screen once the save has submitted it.
+- **The reactive form (`FormBuilderMode.reactive`) kept old values:**
+  - after a workflow action, so the next save sent the old values and the old state back;
+  - when a host gave the same `FormScreen` another document, so a save wrote the first document's values into the second.
 - **Opening the local database no longer depends on `execute` accepting a statement that returns a row.** `PRAGMA mmap_size` answers with the new size. SQLCipher on Android refuses such a statement in `execute`, so an app that opened its database encrypted could not start. It is now sent as a query.
-- **Opening a record replaced a stored value with the fetched one on a field with "Fetch if Empty".** The stored value now stays, as in Desk.
+- **Opening a record replaced a stored value with the fetched one on a field with "Fetch if Empty".** The stored value now stays, as in Desk, also behind a Link that is fetched itself.
 - Sync errors are shown as readable text, not as a raw exception or an HTML page.
 
 ## [2.0.0-beta.5] - 2026-10-24

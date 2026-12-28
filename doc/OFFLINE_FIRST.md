@@ -299,7 +299,7 @@ Attachments queued for offline upload live in `pending_attachments`. Each row ho
 
 - `parent_uuid` / `parent_doctype` — the row that **owns** the Attach field (parent doc OR a child row).
 - `top_parent_uuid` / `top_parent_doctype` — the outbox row that will carry this attachment to the server. Set to the **parent doc's** `mobile_uuid` even when the file lives on a child row.
-- `local_path`, `file_name`, `mime_type`, `is_private`, `state` (`pending|uploading|done|failed`), retry/error metadata.
+- `local_path`, `file_name`, `mime_type`, `is_private`, `state` (`pending|uploading|done|failed|rejected`; `rejected` means that the server refused the file, so it is not sent again), retry/error metadata.
 
 ### Push flow
 

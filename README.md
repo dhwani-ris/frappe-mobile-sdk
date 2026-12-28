@@ -139,7 +139,7 @@ upgrading.
 To stay on the floor of both ranges instead, pin them in your own `pubspec.yaml`
 — a widened range in this package never forces a major on you.
 
-### Upgrading from 2.0.0-beta.4 or older
+### Upgrading from 2.0.0-beta.2 or older
 
 If your app builds its own child table row form, the function needs one more
 parameter. Pass it on, so that a row the user may only read cannot be edited:
@@ -1141,7 +1141,7 @@ LoginScreen(
 
 **Layout:** When multiple methods are enabled, the screen shows: Password (if enabled) → **OR** → Login with mobile → Login with OAuth. If password login is disabled, the mobile OTP section is expanded by default. Opening **Login with mobile** hides the username/password box (toggle); **Back to password** shows it again. Pass `passwordLogin`, `sendLoginOtp`, and `verifyLoginOtp` from the SDK (e.g. `(u,p) => sdk.login(u,p)`) so permissions and locale are applied.
 
-**Style:** Pass optional `style: LoginScreenStyle(...)` to customize title, icon, input decorations, button styles, and padding. Full property list: [DOCUMENTATION.md §6.7](DOCUMENTATION.md#67-login-screen-layout-and-style).
+**Style:** Pass optional `style: LoginScreenStyle(...)` to customize the title, icon, input decorations, button styles and padding. `header` and `footer` take a widget of your own, such as a logo; `loginLabel` sets the text of the button, and `showAppBar: false` hides the bar. The class documents every property.
 
 **OAuth and 401:** If you get *401 Invalid authentication token* on `mobile_auth.configuration` after OAuth login, the server may only accept tokens from `mobile_auth.login`. Ensure the backend accepts the OAuth-issued Bearer token for v2 methods (see [DOCUMENTATION.md §6.6](DOCUMENTATION.md#66-oauth-token-and-v2-apis-401-invalid-authentication-token)).
 
