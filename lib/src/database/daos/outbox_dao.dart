@@ -148,7 +148,9 @@ class OutboxDao {
       return RecordSaveResult.enqueued;
     }
 
-    // INSERT or UPDATE.
+    // INSERT or UPDATE. The user wants the document again, so a DELETE that
+    // still waits is not sent.
+    await _cancelWaiting(doctype, mobileUuid, const [OutboxOperation.delete]);
     final existingInsert = existing.firstWhere(
       (r) => r['operation'] == 'INSERT',
       orElse: () => const <String, Object?>{},

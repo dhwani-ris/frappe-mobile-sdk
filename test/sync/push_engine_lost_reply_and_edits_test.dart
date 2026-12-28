@@ -720,6 +720,31 @@ void main() {
       expect(server.docs, isEmpty);
     });
 
+    test('and saving it again before the next push keeps it', () async {
+      await delete();
+      await save({'mobile_uuid': uuid, 'title': 'B'});
+      await engine().runOnce();
+      await engine().runOnce();
+      expect([for (final d in server.docs.values) d['title']], ['B']);
+      expect((await local(uuid))['title'], 'B');
+      expect(await outbox(), isEmpty);
+    });
+
+    test('and saving it again after the delete was refused', () async {
+      server.docs.clear();
+      server.realLookup = (_, _) async => throw ServerRejection(
+        status: 403,
+        rawBody: '{"exc_type":"PermissionError"}',
+      );
+      await delete();
+      await engine().runOnce();
+      await save({'mobile_uuid': uuid, 'title': 'B'});
+      await engine().runOnce();
+      await engine().runOnce();
+      expect([for (final d in server.docs.values) d['title']], ['B']);
+      expect(await outbox(), isEmpty);
+    });
+
     for (final (status, body, state) in [
       (500, '{"exc_type":"OperationalError"}', OutboxState.failed),
       (403, '{"exc_type":"PermissionError"}', OutboxState.paused),
@@ -753,6 +778,20 @@ void main() {
         },
       );
     }
+  });
+
+  test('a record of the server that is deleted and saved again before the '
+      'push is updated, not deleted', () async {
+    final uuid = await save({'title': 'A'});
+    await engine().runOnce();
+    await repo.deleteDocument(doctype: 'Visit', mobileUuid: uuid);
+    await save({'mobile_uuid': uuid, 'title': 'B'});
+    server.methods.clear();
+    await engine().runOnce();
+    expect(server.methods, isNot(contains('DELETE')));
+    expect(server.docs['V-1']!['title'], 'B');
+    expect((await local(uuid))['title'], 'B');
+    expect(await outbox(), isEmpty);
   });
 
   test('a record deleted while its create fails is not created later, also '

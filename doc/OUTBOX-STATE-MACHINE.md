@@ -89,9 +89,9 @@ The server may have the record. `docs__<doctype>.sync_attempts` is above 0 then,
 | not found | deleted since | Finishes the row. Nothing is sent. |
 | not found | still there | Sends the create again. |
 | the server refuses the question | deleted since | Keeps the DELETE, with the server's reason. A doctype without a `mobile_uuid` field cannot be asked: finishes the row. |
-| the server refuses the question | still there | Sends the create again, because the user may be allowed to create but not to read. |
+| the server refuses the question, or answers with an error such as a 500 | still there | Sends the create again, because the user may be allowed to create but not to read. Only a unique index on `mobile_uuid` then keeps the server from storing the record twice. |
 
-A create is not sent when a DELETE of the same record waits behind it. The DELETE then asks the server as above.
+A create is not sent when a DELETE of the same record waits behind it. The DELETE then asks the server as above. When the user saves the record again, the waiting DELETE is dropped and the record is sent.
 
 `push_base_payload` holds what the server was sent, so the merge can tell the user's changes from the server's. A value that two attempts sent differently is marked as unknown there, and the device's value wins. An attempt that was refused at the first try does not count.
 

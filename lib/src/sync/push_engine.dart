@@ -635,7 +635,9 @@ class PushEngine {
     );
     return queued.any(
       (r) =>
-          r.operation == OutboxOperation.delete && r.state != OutboxState.done,
+          r.operation == OutboxOperation.delete &&
+          r.id > row.id &&
+          r.state != OutboxState.done,
     );
   }
 
