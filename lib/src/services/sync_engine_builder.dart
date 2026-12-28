@@ -128,7 +128,6 @@ Future<Map<String, dynamic>> dispatchHttpSend(
         return await client.document.createDocument(
           doctype,
           Map<String, dynamic>.from(payload),
-          markResolvedExisting: true,
         );
       case 'PUT':
         return await client.document.updateDocument(

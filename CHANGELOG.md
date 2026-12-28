@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Files in mandatory fields go with the document, and the others follow. A field with a `mandatory_depends_on` rule counts as mandatory.
 - **`FrappeSDK(skipLinkedDoctypes: {'User'})`** stops the offline download at the listed doctypes. One Link to `User` otherwise brings in dozens of framework doctypes, and each sync asks for them again. Nothing is skipped by default.
 - **An app can put its own name and logo on the login screen.** `LoginScreenStyle` takes `header`, `footer`, `title`, `loginLabel` and `showAppBar`. Without them the screen looks as before.
-- `FrappeClient.call` takes a `timeout` for that one call.
+- `client.rest.call` and `client.rest.callPublic` take a `timeout` for that one call.
 - `SyncMode` is exported from the package.
 
 ### Changed

@@ -128,14 +128,22 @@ typedef OnResolvedExisting =
       Map<String, dynamic> payload,
     );
 
-/// Set on a create's response when the server already had the document. The push
-/// engine then sends an edit made since the first attempt.
-const String kResolvedExistingKey = '__resolved_existing';
+final Expando<bool> _resolvedExisting = Expando('resolved existing');
 
-Map<String, dynamic> asResolvedExisting(Map<String, dynamic> existing) => {
-  ...existing,
-  kResolvedExistingKey: true,
-};
+/// Marks [response], the answer to a create, as a document the server already
+/// had. The push engine then sends an edit made since the first attempt.
+///
+/// The mark is on the object and not in the map, so apps do not see it. It is
+/// not an argument of `DocumentService.createDocument` either: apps override
+/// that method, and a new parameter would stop them from compiling.
+Map<String, dynamic> asResolvedExisting(Map<String, dynamic> response) {
+  _resolvedExisting[response] = true;
+  return response;
+}
+
+/// Whether [response] was marked by [asResolvedExisting].
+bool isResolvedExisting(Map<String, dynamic> response) =>
+    _resolvedExisting[response] ?? false;
 
 /// Makes an ONLINE create idempotent on `mobile_uuid`.
 ///
@@ -212,14 +220,12 @@ class CreateIdempotencyGuard {
   /// guard is therefore opt-in per payload: a caller that does not mint a uuid
   /// sees no behaviour change at all.
   ///
-  /// With [markResolvedExisting] an existing document comes back carrying
-  /// [kResolvedExistingKey].
+  /// An existing document comes back marked ([isResolvedExisting]).
   Future<Map<String, dynamic>> run({
     required String doctype,
     required Map<String, dynamic> data,
     required Future<Map<String, dynamic>> Function(Map<String, dynamic> payload)
     create,
-    bool markResolvedExisting = false,
   }) {
     final payload = withoutBlankMobileUuid(data);
     final uuid = readMobileUuid(payload);
@@ -232,14 +238,7 @@ class CreateIdempotencyGuard {
     final running = _inFlight[key];
     if (running != null) return running;
 
-    final future = _runGuarded(
-      doctype,
-      uuid,
-      key,
-      payload,
-      create,
-      markResolvedExisting ? asResolvedExisting : (existing) => existing,
-    );
+    final future = _runGuarded(doctype, uuid, key, payload, create);
     _inFlight[key] = future;
     // Cleared in a `whenComplete` rather than a `finally` inside `_runGuarded`
     // so the entry survives exactly as long as the future itself, including the
@@ -253,7 +252,6 @@ class CreateIdempotencyGuard {
     String key,
     Map<String, dynamic> payload,
     Future<Map<String, dynamic>> Function(Map<String, dynamic>) create,
-    Map<String, dynamic> Function(Map<String, dynamic>) resolved,
   ) async {
     // (2) A key we have already attempted means this is a retry, so ask the
     // server before writing. A lookup FAILURE here must not block the create —
@@ -263,7 +261,7 @@ class CreateIdempotencyGuard {
       final existing = await _findQuietly(doctype, uuid);
       if (existing != null) {
         _onResolved?.call(doctype, uuid, existing, payload);
-        return resolved(existing);
+        return asResolvedExisting(existing);
       }
     }
 
@@ -278,7 +276,7 @@ class CreateIdempotencyGuard {
         final existing = await _findQuietly(doctype, uuid);
         if (existing != null) {
           _onResolved?.call(doctype, uuid, existing, payload);
-          return resolved(existing);
+          return asResolvedExisting(existing);
         }
       }
       rethrow;

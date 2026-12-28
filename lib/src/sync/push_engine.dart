@@ -469,7 +469,7 @@ class PushEngine {
         return;
       }
       final sent = await _dispatchOnce(row);
-      if (base != null && sent.response[kResolvedExistingKey] == true) {
+      if (base != null && isResolvedExisting(sent.response)) {
         // An earlier create arrived after the lookup above. The server has the
         // version from before the edit.
         await _sendEditOfCreated(row, sent.response['name'] as String, base);

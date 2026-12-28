@@ -80,7 +80,7 @@ void main() {
         }),
       );
       await expectLater(
-        c.call('x.slow', timeout: const Duration(milliseconds: 20)),
+        c.rest.call('x.slow', timeout: const Duration(milliseconds: 20)),
         throwsA(isA<NetworkException>()),
       );
       expect(await c.call('x.slow'), {'message': 'late'});

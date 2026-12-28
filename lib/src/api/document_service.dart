@@ -49,19 +49,14 @@ class DocumentService {
   ///
   /// A payload with no `mobile_uuid` (or a blank one) takes the original path
   /// unchanged: same request, same errors, no extra round trips.
-  ///
-  /// [markResolvedExisting] is for the push engine, which has to know when the
-  /// answer is an earlier version (see [kResolvedExistingKey]).
   Future<Map<String, dynamic>> createDocument(
     String doctype,
     Map<String, dynamic> data, {
     bool useFrappeClient = false,
-    bool markResolvedExisting = false,
   }) {
     return _idempotency.run(
       doctype: doctype,
       data: data,
-      markResolvedExisting: markResolvedExisting,
       create: (payload) => _create(doctype, payload, useFrappeClient),
     );
   }
