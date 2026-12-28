@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../database/field_type_mapping.dart' show isChildTableFieldType;
 import '../database/schema/system_columns.dart' show nestedSetFieldNames;
 import '../models/doc_type_meta.dart';
 import '../sync/three_way_merge.dart';
@@ -18,6 +19,38 @@ Object? _copy(Object? value) => switch (value) {
   final List<Object?> l => [for (final v in l) _copy(v)],
   _ => value,
 };
+
+/// Gives the child rows in [payload] the names that the server gave them in
+/// [saved].
+///
+/// The form holds the same rows, so its next save updates them. Sent without a
+/// name, they would be new rows to the server, which would drop the stored ones.
+void nameSavedRows(
+  Map<String, Object?> payload, {
+  required Map<String, Object?> saved,
+  required DocTypeMeta meta,
+}) {
+  for (final f in meta.fields) {
+    if (!isChildTableFieldType(f.fieldtype)) continue;
+    final sent = payload[f.fieldname];
+    final stored = saved[f.fieldname];
+    if (sent is! List || stored is! List) continue;
+    if (sent.length != stored.length) continue;
+    for (var i = 0; i < sent.length; i++) {
+      final row = sent[i];
+      final there = stored[i];
+      if (row is! Map || there is! Map) continue;
+      if (!isBlankFieldValue(null, row['name'])) continue;
+      // Not the same row: the server has sorted or changed the table.
+      if (!CreateAttempts._isOnServer(row, there)) continue;
+      try {
+        row['name'] = there['name'];
+      } on UnsupportedError {
+        // A constant row from the host stays as it is.
+      }
+    }
+  }
+}
 
 /// What a form has sent of one new document.
 ///

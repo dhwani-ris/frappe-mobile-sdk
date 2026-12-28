@@ -454,7 +454,16 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
   /// device; `widget.document` does not know it yet.
   String? _createdName;
 
-  String? get _serverName => widget.document?.serverId ?? _createdName;
+  String? get _serverName {
+    final known = widget.document?.serverId ?? _createdName;
+    if (known != null) return known;
+    // A host may have built the document from a server record without giving it
+    // the name. Sent as new, it would make a second one.
+    final name = widget.document?.data['name'];
+    return name is String && name.isNotEmpty && name != widget.document!.localId
+        ? name
+        : null;
+  }
 
   late CreateAttempts _createAttempts = CreateAttempts(
     stored: widget.document?.data,
@@ -714,6 +723,21 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
   void didUpdateWidget(covariant FormScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     final hadEdits = _isFormDirty.value;
+    final otherDocument =
+        oldWidget.meta.name != widget.meta.name ||
+        oldWidget.document?.localId != widget.document?.localId;
+    // By value: a host may build an equal copy in every build, and that is no
+    // reason to forget what the last save returned.
+    final otherData =
+        !ThreeWayMerge.deepEquals(
+          oldWidget.document?.data,
+          widget.document?.data,
+        ) ||
+        !ThreeWayMerge.deepEquals(oldWidget.initialData, widget.initialData);
+    // The controller keeps the values of the same document while it has edits.
+    final keepsEdits = _ownsFormController && hadEdits && !otherDocument;
+    final shownBefore =
+        _savedDocData ?? oldWidget.document?.data ?? oldWidget.initialData;
     // A host reusing this screen for "save and add another" hands over a null
     // document after a populated one. That is a NEW record, so it needs a new
     // identity — otherwise the next create carries the previous document's key
@@ -722,22 +746,26 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
     if (oldWidget.document != null && widget.document == null) {
       _startNewDocumentIdentity();
     }
-    if (oldWidget.document?.serverId != widget.document?.serverId ||
-        oldWidget.api != widget.api ||
-        oldWidget.document?.data != widget.document?.data ||
-        oldWidget.initialData != widget.initialData) {
-      _workflowTransitions = null;
+    if (otherDocument || otherData) {
       _workflowUpdatedDocData = null;
       _savedDocData = null;
-      _lastSubmitted = null;
-      _createdName = null;
+      // The next save then takes the new data where the user changed nothing,
+      // instead of writing the old values over it.
+      _lastSubmitted = keepsEdits ? _lastSubmitted ?? shownBefore : null;
+    }
+    if (otherDocument) _createdName = null;
+    if (otherDocument ||
+        otherData ||
+        oldWidget.document?.serverId != widget.document?.serverId ||
+        oldWidget.api != widget.api) {
+      _workflowTransitions = null;
       _buildMediaResolver();
       _workflowService = widget.api != null
           ? WorkflowService(widget.api!)
           : null;
       _baselineFormData = Map<String, dynamic>.from(_currentDocData);
-      _isFormDirty.value = false;
-      widget.onFormDirtyChanged?.call(false);
+      _isFormDirty.value = keepsEdits;
+      widget.onFormDirtyChanged?.call(keepsEdits);
       _loadWorkflowTransitions();
       _loadSyncErrors();
       _loadPendingAttachmentPaths();
@@ -759,24 +787,21 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
         _evaluateLocationGate();
       }
     }
-    final otherDocument =
-        oldWidget.meta.name != widget.meta.name ||
-        oldWidget.document?.localId != widget.document?.localId;
     if (otherDocument && widget.document != null) {
       _createAttempts = CreateAttempts(stored: widget.document!.data);
     }
     // The controller outlives the change, so it has to take the new values, or
     // a save would write the old ones into this document. Values the user has
-    // typed stay when it is still the same document.
-    final data = widget.document?.data ?? widget.initialData;
-    if (_ownsFormController &&
-        (otherDocument ||
-            !hadEdits &&
-                !ThreeWayMerge.deepEquals(
-                  oldWidget.document?.data ?? oldWidget.initialData,
-                  data,
-                ))) {
-      _formController!.reset(meta: widget.meta, initialData: data);
+    // typed stay when it is still the same document. After the build, because
+    // the host may rebuild when the controller changes.
+    if (_ownsFormController && (otherDocument || otherData && !hadEdits)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _formController!.reset(
+          meta: widget.meta,
+          initialData: widget.document?.data ?? widget.initialData,
+        );
+      });
     }
   }
 
@@ -953,11 +978,16 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
       if (local == null || local['sync_status'] == 'synced') {
         // The server has saved it already. Sent again, it would run the save
         // hooks twice, and a cancelled document would be refused.
-        await widget.repository.applyServerDocument(
-          doctype: doctype,
-          serverName: serverName,
-          data: updated,
-        );
+        // Online mode only keeps a copy up to date that is already there.
+        if (local != null || widget.repository.offlineMode.enabled) {
+          await _storeCopy(
+            () => widget.repository.applyServerDocument(
+              doctype: doctype,
+              serverName: serverName,
+              data: updated,
+            ),
+          );
+        }
       } else {
         // An edit is still waiting on the device. The server's copy replaces it
         // and goes out in its place.
@@ -1303,12 +1333,26 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
     Map<String, dynamic> saved,
   ) async {
     if (!meta.isSubmittable) return saved;
+    // With a SyncService, a save in online mode has always left the document a
+    // draft. A submit cannot be undone, so that stays.
+    if (widget.syncService != null) return saved;
     if ((int.tryParse('${saved['docstatus'] ?? 0}') ?? 0) != 0) return saved;
     final submitted = await widget.api!.document.submitDocument(
       meta.name,
       saved['name'].toString(),
     );
     return {...saved, ...submitted, 'docstatus': 1};
+  }
+
+  /// Stores the device's copy of what the server has just saved. When that
+  /// fails, the save has still succeeded, and an error would make the user save
+  /// again.
+  Future<void> _storeCopy(Future<void> Function() store) async {
+    try {
+      await store();
+    } catch (e, st) {
+      sdkLog('FormScreen.save: the local copy was not stored — $e\n$st');
+    }
   }
 
   Future<void> _handleSubmit(Map<String, dynamic> formData) async {
@@ -1323,6 +1367,17 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
     final current = _currentDocData;
     final lastSubmitted = _lastSubmitted;
     final attempts = _createAttempts;
+    // The document as the user leaves it: what they changed over what it is now.
+    Map<String, dynamic> withChanges(Map<String, dynamic> values) => {
+      ...current,
+      ...lastSubmitted == null
+          ? values
+          : ThreeWayMerge.mergeFields(
+              base: lastSubmitted,
+              ours: values,
+              theirs: current,
+            ),
+    };
     bool stillShown() =>
         widget.meta.name == meta.name &&
         widget.document?.localId == document?.localId;
@@ -1384,20 +1439,18 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
 
     // Offline-first contract: every save queues to docs__ + outbox;
     // push is driven by the cloud icon / Sync. Server-first below
-    // runs only in legacy online-only mode where there is no outbox.
-    final offlineEnabled = widget.repository.offlineMode.enabled;
-    bool serverReachable = !offlineEnabled && widget.api != null;
-    if (serverReachable && widget.syncService != null) {
-      try {
-        serverReachable = await widget.syncService!.isOnline();
-      } catch (e, st) {
-        sdkLog('FormScreen.save: isOnline check failed — $e\n$st');
-        serverReachable = false;
-      }
-    }
+    // runs only in legacy online-only mode where there is no outbox: the save
+    // reaches the server or fails. `SyncService.isOnline` cannot tell which, it
+    // is false whenever offline mode is off.
+    final serverFirst =
+        !widget.repository.offlineMode.enabled && widget.api != null;
+    // With a SyncService, a save in online mode has never left a copy on the
+    // device. The table for it would make the next start clean up after offline
+    // mode.
+    final keepsCopy = widget.syncService == null;
 
     try {
-      if (widget.api != null && serverReachable) {
+      if (serverFirst) {
         // Server-first: create/update on server, then update local.
         // Treat an offline-only document (document!=null but serverId==null)
         // the same as a brand-new doc — the server has never seen it, so we
@@ -1452,35 +1505,34 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
               // the server snapshot. Without this, the failed outbox
               // row + dirty docs__ row from the prior failed attempt
               // would stay behind alongside the freshly-synced row.
-              await widget.repository.reconcileServerSave(
-                doctype: meta.name,
-                mobileUuid: document.localId,
-                serverName: serverName,
-                serverData: merged,
-              );
+              if (keepsCopy) {
+                await _storeCopy(
+                  () => widget.repository.reconcileServerSave(
+                    doctype: meta.name,
+                    mobileUuid: document.localId,
+                    serverName: serverName,
+                    serverData: merged,
+                  ),
+                );
+              }
               if (stillShown()) {
+                nameSavedRows(payload, saved: merged, meta: meta);
                 _createdName = serverName;
                 _savedDocData = merged;
                 _lastSubmitted = copyOfValues(payload);
               }
-            } else {
-              await widget.repository.applyServerDocument(
-                doctype: meta.name,
-                serverName: serverName,
-                data: merged,
+            } else if (keepsCopy) {
+              await _storeCopy(
+                () => widget.repository.applyServerDocument(
+                  doctype: meta.name,
+                  serverName: serverName,
+                  data: merged,
+                ),
               );
             }
           }
         } else {
-          final outgoing = Map<String, dynamic>.from(
-            lastSubmitted == null
-                ? {...current, ...payload}
-                : ThreeWayMerge.mergeFields(
-                    base: lastSubmitted,
-                    ours: payload,
-                    theirs: current,
-                  ),
-          );
+          final outgoing = withChanges(payload);
           final existingData = {...outgoing};
           dropBlanksNotLoaded(outgoing, loaded: current, meta: meta);
           if (meta.isTree) {
@@ -1494,16 +1546,21 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
           var saved = {...existingData, ...updated, 'name': savedName};
           // Before the submit: when that is refused, the update stands.
           if (stillShown()) {
+            nameSavedRows(payload, saved: saved, meta: meta);
             _savedDocData = saved;
             _lastSubmitted = copyOfValues(payload);
           }
           saved = await _submitIfDraft(meta, saved);
           if (stillShown()) _savedDocData = saved;
-          await widget.repository.applyServerDocument(
-            doctype: meta.name,
-            serverName: savedName,
-            data: saved,
-          );
+          if (keepsCopy) {
+            await _storeCopy(
+              () => widget.repository.applyServerDocument(
+                doctype: meta.name,
+                serverName: savedName,
+                data: saved,
+              ),
+            );
+          }
         }
         if (mounted) {
           if (stillShown()) {
@@ -1547,7 +1604,7 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
       } else {
         await widget.repository.saveDocument(
           doctype: meta.name,
-          data: {...current, ...payload, 'mobile_uuid': document.localId},
+          data: {...withChanges(payload), 'mobile_uuid': document.localId},
         );
       }
 
@@ -1606,13 +1663,9 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
 
     try {
       final offlineEnabled = widget.repository.offlineMode.enabled;
-      if (!offlineEnabled &&
-          widget.api != null &&
-          widget.document!.serverId != null) {
-        await widget.api!.document.deleteDocument(
-          widget.meta.name,
-          widget.document!.serverId!,
-        );
+      final serverName = _serverName;
+      if (!offlineEnabled && widget.api != null && serverName != null) {
+        await widget.api!.document.deleteDocument(widget.meta.name, serverName);
         // The server doc is gone; drop the local docs__ mirror too, else it
         // reappears in list screens until the next pull (PR#36 round-4 B5).
         await widget.repository.hardDeleteLocalMirror(

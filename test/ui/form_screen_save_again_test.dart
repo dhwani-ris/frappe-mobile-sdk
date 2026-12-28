@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frappe_mobile_sdk/frappe_mobile_sdk.dart';
 import 'package:frappe_mobile_sdk/src/services/local_writer.dart';
+import 'package:frappe_mobile_sdk/src/ui/form/form_controller.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -35,6 +36,7 @@ const _uuid = '7b0a4c1e-6f0e-4f57-9a53-1c2d3e4f5a6b';
 class _Site {
   Map<String, dynamic>? doc;
   final log = <(String, Map<String, dynamic>)>[];
+  final deleted = <String>[];
 
   /// Runs on every save, like a `validate` hook.
   void Function(Map<String, dynamic> doc)? hook;
@@ -79,6 +81,10 @@ class _Site {
         });
       }
       if (req.method == 'GET') return answer({'data': doc ?? {}});
+      if (req.method == 'DELETE') {
+        deleted.add(req.url.pathSegments.last);
+        return answer({'data': 'ok'}, 202);
+      }
       final body = jsonDecode(req.body) as Map<String, dynamic>;
       log.add((req.method, body));
       if (req.method == 'POST') {
@@ -168,6 +174,9 @@ void main() {
     required Document document,
     DocTypeMeta? meta,
     OfflineRepository? repository,
+    void Function(FormController)? onController,
+    SyncService? syncService,
+    FieldChangeHandler? onFieldChange,
   }) async {
     await tester.pumpWidget(
       MaterialApp(
@@ -180,6 +189,9 @@ void main() {
             api: site.client,
             mode: mode,
             registerSubmit: (t) => submit = t,
+            onControllerReady: onController,
+            syncService: syncService,
+            onFieldChange: onFieldChange,
           ),
         ),
       ),
@@ -448,6 +460,58 @@ void main() {
         expect(find.text('typed'), findsOneWidget);
       });
 
+      testWidgets('the host rebuilds with a copy from before the save: the '
+          'next save still builds on what was saved', (tester) async {
+        await prepare(tester);
+        site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
+        final before = {...site.doc!};
+        Document copy() => Document(
+          localId: _uuid,
+          doctype: 'Visit',
+          serverId: 'V-1',
+          data: {...before},
+          modified: 0,
+        );
+        await open(tester, mode, document: copy());
+        await type(tester, 1, 'X');
+        await save(tester);
+        await open(tester, mode, document: copy());
+        expect(find.text('X'), findsOneWidget);
+        await type(tester, 0, 'B');
+        await save(tester);
+        expect((site.doc!['title'], site.doc!['code']), ('B', 'X'));
+      });
+
+      testWidgets('two documents with the same values are still two', (
+        tester,
+      ) async {
+        await prepare(tester);
+        Document doc(String id) => Document(
+          localId: id,
+          doctype: 'Visit',
+          data: const {'title': 'A'},
+          modified: 0,
+        );
+        await open(tester, mode, document: doc('one'));
+        await type(tester, 1, 'typed in one');
+        await open(tester, mode, document: doc('two'));
+        await save(tester);
+        expect(site.doc!['mobile_uuid'], 'two');
+        expect(site.doc!['code'] ?? '', '');
+      });
+
+      testWidgets('a record that this screen created is deleted by the name '
+          'the server gave it', (tester) async {
+        await prepare(tester);
+        await open(tester, mode, document: onDevice(const {'title': 'A'}));
+        await save(tester);
+        await tester.tap(find.byIcon(Icons.delete).first);
+        await settle(tester);
+        await tester.tap(find.text('Delete').last);
+        await settle(tester);
+        expect(site.deleted, ['V-1']);
+      });
+
       testWidgets('a screen reused for another document shows and saves that '
           'one', (tester) async {
         await prepare(tester);
@@ -493,4 +557,305 @@ void main() {
       });
     });
   }
+
+  testWidgets('the legacy form keeps the name of a row added in the first '
+      'save too', (tester) async {
+    await prepare(tester);
+    site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
+    var rows = <Map<String, dynamic>>[];
+    await open(
+      tester,
+      FormBuilderMode.legacy,
+      document: onServer(),
+      // Adds a row for each code that is typed.
+      onFieldChange: (field, value, data, {source = ChangeSource.user}) {
+        if (field != 'code') return null;
+        rows = [
+          ...((data['items'] as List?) ?? const []).cast(),
+          {'label': '$value'},
+        ];
+        return {'items': rows};
+      },
+    );
+    await type(tester, 1, 'one');
+    await save(tester);
+    final name = ((site.doc!['items'] as List).single as Map)['name'];
+    await type(tester, 1, 'two');
+    await save(tester);
+    final sent = (site.log.last.$2['items'] as List).cast<Map>();
+    expect([for (final r in sent) r['label']], ['one', 'two']);
+    expect(sent.first['name'], name);
+  });
+
+  // As the SDK's own screens open it. In online mode `isOnline` is false.
+  group('online mode with a SyncService', () {
+    const mode = FormBuilderMode.legacy;
+    SyncService sync() => SyncService(
+      site.client,
+      online,
+      fx.db,
+      offlineMode: const OfflineMode(enabled: false, isPersisted: true),
+    );
+
+    testWidgets('a second and a third save arrive', (tester) async {
+      await prepare(tester);
+      site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
+      await open(tester, mode, document: onServer(), syncService: sync());
+      for (final code in ['X', 'Y', '']) {
+        await type(tester, 1, code);
+        await save(tester);
+        expect(site.doc!['code'], code);
+      }
+      expect(site.methods, ['PUT', 'PUT', 'PUT']);
+    });
+
+    testWidgets('an edit made after the reply to a create was lost arrives', (
+      tester,
+    ) async {
+      await prepare(tester);
+      await open(
+        tester,
+        mode,
+        document: onDevice(const {'title': 'A'}),
+        syncService: sync(),
+      );
+      site.loseReply = true;
+      await save(tester);
+      site.restore();
+      await type(tester, 0, 'B');
+      await save(tester);
+      expect(site.doc!['title'], 'B');
+    });
+
+    testWidgets('a save does not submit the document, as before', (
+      tester,
+    ) async {
+      final meta = _visit(submittable: true);
+      await prepare(tester, meta: meta);
+      site.doc = {'name': 'V-1', 'title': 'A', 'docstatus': 0, 'modified': 'm'};
+      await open(
+        tester,
+        mode,
+        meta: meta,
+        document: onServer(),
+        syncService: sync(),
+      );
+      for (final code in ['X', 'Y']) {
+        await type(tester, 1, code);
+        await save(tester);
+      }
+      expect((site.doc!['code'], site.doc!['docstatus']), ('Y', 0));
+    });
+
+    testWidgets('a document that only has its name in the data is updated, '
+        'not created again', (tester) async {
+      await prepare(tester);
+      site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
+      await open(
+        tester,
+        mode,
+        document: onDevice({...site.doc!}),
+        syncService: sync(),
+      );
+      await type(tester, 1, 'X');
+      await save(tester);
+      expect(site.methods, ['PUT']);
+      expect(site.doc!['code'], 'X');
+    });
+
+    testWidgets('nothing is kept on the device: a local table would start the '
+        'clean-up of offline mode', (tester) async {
+      await prepare(tester);
+      Future<List<Object?>> tables() async => [
+        for (final r in await fx.db.rawDatabase.query(
+          'sqlite_master',
+          where: "type = 'table' AND name LIKE 'docs~_~_%' ESCAPE '~'",
+        ))
+          r['name'],
+      ];
+      await tester.runAsync(() async {
+        for (final t in await tables()) {
+          await fx.db.rawDatabase.execute('DROP TABLE "$t"');
+        }
+        for (final m in [_visit(), _item]) {
+          await fx.db.doctypeMetaDao.upsertMetaJson(
+            m.name,
+            jsonEncode(m.toJson()),
+          );
+        }
+      });
+      // As after a start of the app: it has made no table yet.
+      online = OfflineRepository(
+        fx.db,
+        offlineMode: const OfflineMode(enabled: false, isPersisted: true),
+        client: site.client,
+        metaFetcher: (d) async => d == 'Visit' ? _visit() : _item,
+      );
+      site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
+      await open(tester, mode, document: onServer(), syncService: sync());
+      await type(tester, 1, 'X');
+      await save(tester);
+      expect(site.doc!['code'], 'X');
+      expect(await tester.runAsync(tables), isEmpty);
+    });
+  });
+
+  testWidgets('a copy that cannot be stored on the device does not make the '
+      'save fail', (tester) async {
+    await prepare(tester);
+    await tester.runAsync(() async {
+      await fx.db.rawDatabase.execute(
+        'CREATE TRIGGER full BEFORE INSERT ON docs__visit '
+        "BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+      );
+    });
+    site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
+    await open(tester, FormBuilderMode.legacy, document: onServer());
+    await type(tester, 1, 'X');
+    await save(tester);
+    expect(find.text('Saved successfully'), findsOneWidget);
+    expect(find.textContaining('disk full'), findsNothing);
+  });
+
+  group('the reactive form', () {
+    const mode = FormBuilderMode.reactive;
+
+    testWidgets('new data for the open document keeps what is typed, however '
+        'often it comes', (tester) async {
+      await prepare(tester);
+      site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
+      await open(tester, mode, document: onServer());
+      await type(tester, 1, 'typed');
+      for (final title in ['from a sync', 'from the next one']) {
+        site.doc!['title'] = title;
+        await open(tester, mode, document: onServer());
+        expect(find.text('typed'), findsOneWidget);
+      }
+      await save(tester);
+      // The title was not touched, so the save does not set it back.
+      expect(
+        (site.doc!['title'], site.doc!['code']),
+        ('from the next one', 'typed'),
+      );
+    });
+
+    testWidgets('and in offline mode the local save does not set back what a '
+        'sync has changed', (tester) async {
+      await prepare(tester);
+      Document doc(String title) => Document(
+        localId: _uuid,
+        doctype: 'Visit',
+        serverId: 'V-1',
+        data: {'name': 'V-1', 'title': title, 'modified': 'm of $title'},
+        modified: 0,
+      );
+      await open(tester, mode, repository: fx.repo, document: doc('A'));
+      await type(tester, 1, 'typed');
+      await open(tester, mode, repository: fx.repo, document: doc('synced'));
+      await save(tester);
+      final row = await tester.runAsync(() => fx.row('docs__visit', _uuid));
+      expect((row!['title'], row['code']), ('synced', 'typed'));
+    });
+
+    testWidgets('a host may rebuild when the controller changes', (
+      tester,
+    ) async {
+      await prepare(tester);
+      site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
+      final document = ValueNotifier(onServer());
+      addTearDown(document.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setHost) => ValueListenableBuilder(
+                valueListenable: document,
+                builder: (_, d, _) => FormScreen(
+                  meta: _visit(),
+                  showWorkflowActions: false,
+                  document: d,
+                  repository: online,
+                  api: site.client,
+                  mode: mode,
+                  onControllerReady: (c) => c.addListener(() => setHost(() {})),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await settle(tester);
+      site.doc!['title'] = 'from a sync';
+      document.value = onServer();
+      await settle(tester);
+      expect(tester.takeException(), isNull);
+      expect(find.text('from a sync'), findsOneWidget);
+    });
+
+    for (final created in [false, true]) {
+      testWidgets('a row added in the first save keeps its name in the '
+          'second, record ${created ? 'created here' : 'from the server'}', (
+        tester,
+      ) async {
+        await prepare(tester);
+        if (!created) {
+          site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
+        }
+        late FormController form;
+        await open(
+          tester,
+          mode,
+          document: created ? onDevice(const {'title': 'A'}) : onServer(),
+          onController: (c) => form = c,
+        );
+        List<Map<String, dynamic>> rows() => [
+          for (final r in (form.getValue('items') as List?) ?? const [])
+            {...r as Map<String, dynamic>},
+        ];
+        form.setValue('items', [
+          {'label': 'one'},
+        ]);
+        await settle(tester);
+        await save(tester);
+        final name = ((site.doc!['items'] as List).single as Map)['name'];
+
+        form.setValue('items', [
+          ...rows(),
+          {'label': 'two'},
+        ]);
+        await settle(tester);
+        await save(tester);
+        final sent = (site.log.last.$2['items'] as List).cast<Map>();
+        expect([for (final r in sent) r['label']], ['one', 'two']);
+        expect(sent.first['name'], name);
+      });
+    }
+
+    testWidgets('a row added while the save runs stays', (tester) async {
+      await prepare(tester);
+      site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
+      late FormController form;
+      await open(
+        tester,
+        mode,
+        document: onServer(),
+        onController: (c) => form = c,
+      );
+      form.setValue('items', [
+        {'label': 'one'},
+      ]);
+      await settle(tester);
+      final reply = Completer<void>();
+      site.hold = reply.future;
+      submit!();
+      await settle(tester);
+      form.setValue('items', [
+        {'label': 'one'},
+        {'label': 'two'},
+      ]);
+      reply.complete();
+      await settle(tester);
+      expect(form.getValue('items'), hasLength(2));
+    });
+  });
 }

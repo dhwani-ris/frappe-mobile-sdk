@@ -330,6 +330,20 @@ void main() {
     expect(await queue(tester), ['UPDATE:pending']);
   });
 
+  testWidgets('a copy that cannot be stored on the device does not make the '
+      'action fail', (tester) async {
+    await tester.runAsync(
+      () => fx.db.rawDatabase.execute(
+        'CREATE TRIGGER full BEFORE UPDATE ON docs__visit '
+        "BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+      ),
+    );
+    await approve(tester);
+    expect(stored['workflow_state'], 'Approved');
+    expect(find.text('Workflow: Approve'), findsOneWidget);
+    expect(find.textContaining('disk full'), findsNothing);
+  });
+
   group('online mode', () {
     late OfflineRepository online;
 
@@ -363,6 +377,36 @@ void main() {
         expect(await queue(tester), isEmpty);
       });
     }
+
+    testWidgets('a document that has no copy on the device gets none', (
+      tester,
+    ) async {
+      Future<List<Object?>> tables() async => [
+        for (final r in await fx.db.rawDatabase.query(
+          'sqlite_master',
+          where: "type = 'table' AND name = 'docs__visit'",
+        ))
+          r['name'],
+      ];
+      await tester.runAsync(() async {
+        await fx.db.rawDatabase.execute('DROP TABLE docs__visit');
+        await fx.db.doctypeMetaDao.upsertMetaJson(
+          'Visit',
+          jsonEncode(_meta.toJson()),
+        );
+      });
+      // As after a start of the app: it has made no table yet.
+      online = OfflineRepository(
+        fx.db,
+        offlineMode: const OfflineMode(enabled: false, isPersisted: true),
+        client: client,
+        metaFetcher: (_) async => _meta,
+      );
+      await approve(tester, repo: online);
+
+      expect(find.text('Workflow: Approve'), findsOneWidget);
+      expect(await tester.runAsync(tables), isEmpty);
+    });
 
     testWidgets('a reply without a document creates nothing on the server', (
       tester,
