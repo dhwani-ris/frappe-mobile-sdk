@@ -842,7 +842,7 @@ class OfflineRepository {
         doctype: doctype,
         mobileUuid: mobileUuid,
         operation: OutboxOperation.delete,
-        mayBeOnServer: await _createWasAttempted(txn, tableName, mobileUuid),
+        mayBeOnServer: await _mayBeOnServer(txn, tableName, mobileUuid),
       );
 
       if (result == RecordSaveResult.cancelledLocally) {
@@ -927,8 +927,9 @@ class OfflineRepository {
   }
 
   /// True when a push of this document was started. The server may then have
-  /// it, also when the create ended with an error or without a reply.
-  Future<bool> _createWasAttempted(
+  /// it, also when the create ended with an error or without a reply. A pull
+  /// that has found it since stores its name.
+  Future<bool> _mayBeOnServer(
     Transaction txn,
     String tableName,
     String mobileUuid,
@@ -936,12 +937,14 @@ class OfflineRepository {
     try {
       final rows = await txn.query(
         tableName,
-        columns: ['sync_attempts'],
+        columns: ['server_name', 'sync_attempts'],
         where: 'mobile_uuid = ?',
         whereArgs: [mobileUuid],
         limit: 1,
       );
-      return rows.isNotEmpty && (rows.first['sync_attempts'] as int? ?? 0) > 0;
+      if (rows.isEmpty) return false;
+      return (rows.first['server_name'] as String? ?? '').isNotEmpty ||
+          (rows.first['sync_attempts'] as int? ?? 0) > 0;
     } on DatabaseException catch (e) {
       if (!_isBenignSchemaAbsence(e)) rethrow;
       return false;
@@ -966,9 +969,12 @@ class OfflineRepository {
   Future<void> replaceWithServerDocument({
     required String doctype,
     required Map<String, dynamic> data,
-  }) async {
-    final tableName = normalizeDoctypeTableName(doctype);
-    await _database.rawDatabase.transaction((txn) async {
+  }) => _applyServerRows(
+    doctype,
+    [data],
+    // In the same transaction as the copy, so that the edit is not lost when
+    // that cannot be stored.
+    around: (txn, tableName, apply) async {
       final rows = await txn.query(
         tableName,
         columns: ['mobile_uuid'],
@@ -976,9 +982,8 @@ class OfflineRepository {
         whereArgs: [data['name']],
         limit: 1,
       );
-      if (rows.isEmpty) return;
+      if (rows.isEmpty) return apply();
       final uuid = rows.first['mobile_uuid'] as String;
-      await PendingAttachmentDao(txn).deleteForTopParent(uuid);
       await txn.update(
         tableName,
         <String, Object?>{
@@ -990,9 +995,11 @@ class OfflineRepository {
         where: 'mobile_uuid = ?',
         whereArgs: [uuid],
       );
-    });
-    await applyServerPage(doctype: doctype, rows: [data]);
-  }
+      await apply();
+      // Last: a rollback does not bring the files back.
+      await PendingAttachmentDao(txn).deleteForTopParent(uuid);
+    },
+  );
 
   /// Applies a page of server-pulled snapshots via PullApply.
   /// Used by SyncService to batch apply a whole page of data.
@@ -1002,7 +1009,20 @@ class OfflineRepository {
     bool isInitialSync = false,
   }) async {
     if (rows.isEmpty) return;
+    await _applyServerRows(doctype, rows, isInitialSync: isInitialSync);
+  }
 
+  Future<void> _applyServerRows(
+    String doctype,
+    List<Map<String, dynamic>> rows, {
+    bool isInitialSync = false,
+    Future<void> Function(
+      Transaction txn,
+      String tableName,
+      Future<void> Function() apply,
+    )?
+    around,
+  }) async {
     final meta = await _loadMeta(doctype);
     if (meta == null) {
       // Meta absent means the DocType schema was never synced — we cannot
@@ -1018,14 +1038,17 @@ class OfflineRepository {
     final tableName = normalizeDoctypeTableName(doctype);
     await _ensurePerDoctypeTable(doctype, tableName, meta);
     final childMetas = await _resolveChildMetas(doctype, meta);
-    await PullApply.applyPage(
-      db: _database.rawDatabase,
-      parentMeta: meta,
-      parentTable: tableName,
-      childMetasByFieldname: childMetas,
-      rows: rows,
-      isInitialSync: isInitialSync,
-    );
+    await _database.rawDatabase.transaction((txn) async {
+      Future<void> apply() => PullApply.applyPageInTxn(
+        txn: txn,
+        parentMeta: meta,
+        parentTable: tableName,
+        childMetasByFieldname: childMetas,
+        rows: rows,
+        isInitialSync: isInitialSync,
+      );
+      await (around == null ? apply() : around(txn, tableName, apply));
+    });
   }
 
   /// Runs a list of DDL statements inside a single SQLite transaction.

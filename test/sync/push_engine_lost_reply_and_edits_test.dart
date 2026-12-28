@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frappe_mobile_sdk/src/api/client.dart';
+import 'package:frappe_mobile_sdk/src/api/create_idempotency.dart';
 import 'package:frappe_mobile_sdk/src/concurrency/concurrency_pool.dart';
 import 'package:frappe_mobile_sdk/src/database/app_database.dart';
 import 'package:frappe_mobile_sdk/src/database/daos/outbox_dao.dart';
@@ -36,6 +37,7 @@ void main() {
   final visit = DocTypeMeta(
     name: 'Visit',
     fields: [
+      DocField(fieldname: 'mobile_uuid', fieldtype: 'Data'),
       DocField(fieldname: 'title', fieldtype: 'Data'),
       DocField(fieldname: 'status', fieldtype: 'Data'),
       DocField(fieldname: 'photo', fieldtype: 'Attach Image'),
@@ -598,6 +600,201 @@ void main() {
       expect(await db.query('pending_attachments'), isEmpty);
     },
   );
+
+  group(
+    'a merge of a record with a Link to one that was made on the device',
+    () {
+      late String siteUuid;
+      Map<String, dynamic> linked(String title, [String? uuid]) => {
+        'mobile_uuid': ?uuid,
+        'title': title,
+        'site': siteUuid,
+        'site__is_local': 1,
+      };
+      setUp(() async => siteUuid = await save({'title': 'S'}, dt: 'Site'));
+
+      test('edited while its create runs, then on the server', () async {
+        await engine().runOnce();
+        final uuid = await save(linked('A'));
+        server.onSend = () async {
+          server.onSend = null;
+          await save(linked('B', uuid));
+        };
+        await engine().runOnce();
+        server.edit('V-2', {'status': 'Checked'});
+        await engine().runOnce();
+        await engine().runOnce();
+        expect(await outbox(), isEmpty);
+        final doc = server.docs['V-2']!;
+        expect(
+          (doc['title'], doc['status'], doc['site']),
+          ('B', 'Checked', 'V-1'),
+        );
+      });
+
+      test('edited after the reply to its create was lost', () async {
+        await engine().runOnce();
+        server.replyLost = 9;
+        final uuid = await save(linked('A'));
+        await engine().runOnce();
+        server.replyLost = 0;
+        await save(linked('B', uuid));
+        await engine().runOnce();
+        await engine().runOnce();
+        expect(await outbox(), isEmpty);
+        expect(server.docs['V-2']!['title'], 'B');
+      });
+    },
+  );
+
+  group('saved twice before the first push, whose second try finds the '
+      'document', () {
+    late String uuid;
+    setUp(() async {
+      uuid = await save({'title': 'A'});
+      await save({'mobile_uuid': uuid, 'title': 'B'});
+      server
+        ..replyLost = 1
+        ..adoptTwin = true;
+    });
+
+    test(
+      'a value changed back meanwhile is changed back on the server',
+      () async {
+        server.onStored = () async {
+          server.onStored = null;
+          await save({'mobile_uuid': uuid, 'title': 'A'});
+        };
+        await engine().runOnce();
+        await engine().runOnce();
+        expect(await outbox(), isEmpty);
+        expect(server.docs['V-1']!['title'], 'A');
+        expect((await local(uuid))['title'], 'A');
+      },
+    );
+
+    test('without an edit nothing more is sent: the user may be allowed to '
+        'create a record but not to change it', () async {
+      server.refusePut = true;
+      await engine().runOnce();
+      expect(server.methods, ['POST', 'POST']);
+      expect(await outbox(), isEmpty);
+    });
+  });
+
+  test('a record submitted offline whose create got no reply is no conflict '
+      'when the submit is refused', () async {
+    server.replyLost = 9;
+    final uuid = await save({'title': 'A', 'docstatus': 1});
+    await engine().runOnce();
+    server
+      ..replyLost = 0
+      ..refuseSubmit = true;
+    await engine().runOnce();
+    expect((await outbox()).single.operation, OutboxOperation.submit);
+    expect((await local(uuid))['sync_status'], isNot('conflict'));
+  });
+
+  group('deleting a record whose create got no reply', () {
+    late String uuid;
+    setUp(() async {
+      server.replyLost = 9;
+      uuid = await save({'title': 'A'});
+      await engine().runOnce();
+      server.replyLost = 0;
+    });
+
+    Future<void> delete() =>
+        repo.deleteDocument(doctype: 'Visit', mobileUuid: uuid);
+
+    test('also when a pull has found it and the user has edited it', () async {
+      await repo.applyServerPage(
+        doctype: 'Visit',
+        rows: [
+          {...server.docs['V-1']!},
+        ],
+      );
+      await save({'mobile_uuid': uuid, 'title': 'B'});
+      await delete();
+      await engine().runOnce();
+      expect(server.docs, isEmpty);
+    });
+
+    for (final (status, body, state) in [
+      (500, '{"exc_type":"OperationalError"}', OutboxState.failed),
+      (403, '{"exc_type":"PermissionError"}', OutboxState.paused),
+    ]) {
+      test(
+        'a server that answers $status has not said that it is not there',
+        () async {
+          final client = FrappeClient(
+            'http://localhost',
+            httpClient: MockClient(
+              (_) async => http.Response(
+                body,
+                status,
+                headers: const {'content-type': 'application/json'},
+              ),
+            ),
+          );
+          server.realLookup = (dt, uuid) =>
+              lookupByMobileUuid(client, dt, uuid);
+          await delete();
+          await engine().runOnce();
+          final row = (await outbox()).single;
+          expect((row.operation, row.state), (OutboxOperation.delete, state));
+          expect((await local(uuid))['sync_status'], 'deleted');
+
+          server.realLookup = null;
+          await OutboxDao(db).resetToPending(row.id);
+          await engine().runOnce();
+          expect(server.docs, isEmpty);
+          expect(await outbox(), isEmpty);
+        },
+      );
+    }
+  });
+
+  test('a record deleted while its create fails is not created later, also '
+      'when the server cannot be asked at first', () async {
+    final uuid = await save({'title': 'A'});
+    server
+      ..offline = true
+      ..onSend = () async {
+        server.onSend = null;
+        await repo.deleteDocument(doctype: 'Visit', mobileUuid: uuid);
+      };
+    await engine().runOnce();
+    server
+      ..offline = false
+      ..methods.clear();
+    await engine().runOnce();
+    expect(server.methods, isEmpty);
+    expect(await outbox(), isEmpty);
+    expect(await db.query('docs__visit'), isEmpty);
+  });
+
+  test('an edit stays when the server copy that should replace it cannot be '
+      'stored', () async {
+    final uuid = await save({'title': 'A'});
+    await engine().runOnce();
+    await save({'mobile_uuid': uuid, 'title': 'B', 'photo': file('a.jpg')});
+    await db.execute(
+      "CREATE TRIGGER full BEFORE UPDATE ON docs__visit WHEN NEW.title = 'A' "
+      "BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    );
+    await expectLater(
+      repo.replaceWithServerDocument(
+        doctype: 'Visit',
+        data: await server.fetch('Visit', 'V-1'),
+      ),
+      throwsA(isA<DatabaseException>()),
+    );
+    final row = await local(uuid);
+    expect((row['title'], row['sync_status']), ('B', 'dirty'));
+    final queued = (await db.query('pending_attachments')).single;
+    expect(File(queued['local_path']! as String).existsSync(), isTrue);
+  });
 }
 
 class _Server {
@@ -614,6 +811,15 @@ class _Server {
   bool uploadFails = false;
   bool refusePut = false;
   bool refuseTwin = false;
+
+  /// A second create is answered with the document that is there, as
+  /// `DocumentService.createDocument` does.
+  bool adoptTwin = false;
+  bool refuseSubmit = false;
+  final methods = <String>[];
+
+  /// Runs when a create is stored, before its reply.
+  Future<void> Function()? onStored;
   void Function()? onDelete;
   bool offline = false;
   String? refuseTitle;
@@ -657,6 +863,7 @@ class _Server {
     String? name,
   ) async {
     sends++;
+    methods.add(method);
     await onSend?.call();
     if (offline) {
       await onOffline?.call();
@@ -676,6 +883,7 @@ class _Server {
         (d) => d['mobile_uuid'] == payload['mobile_uuid'],
       );
       if (twin.isNotEmpty) {
+        if (adoptTwin) return asResolvedExisting({...twin.first});
         if (!refuseTwin) throw TimeoutError(message: 'no reply');
         throw ServerRejection(
           status: 417,
@@ -692,6 +900,7 @@ class _Server {
       onInsert?.call(doc);
       doc['modified'] = _now();
       docs[id] = doc;
+      await onStored?.call();
       if (replyLost-- > 0) throw TimeoutError(message: 'no reply');
       return {...doc};
     }
@@ -701,7 +910,7 @@ class _Server {
       return const {};
     }
     final doc = docs[name]!;
-    if (method == 'PUT' && refusePut) {
+    if (method == 'PUT' && refusePut || method == 'SUBMIT' && refuseSubmit) {
       throw ServerRejection(
         status: 417,
         rawBody: '{"exc_type":"ValidationError"}',

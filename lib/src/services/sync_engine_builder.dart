@@ -197,11 +197,12 @@ Future<Map<String, dynamic>> dispatchHttpSend(
 }
 
 /// Asks the server for the document an earlier create may have made (L3
-/// idempotency probe). Null when there is none, or the doctype cannot be asked,
-/// for example because it has no `mobile_uuid` field.
+/// idempotency probe). Null when there is none.
 ///
-/// Throws [NetworkError] when the server did not answer. That is not "none":
-/// creating the document then could make a second one.
+/// Anything else is not "none". Throws [NetworkError] when the server did not
+/// answer, because it may the next time, and [ServerRejection] when it refused
+/// the question, for example because the user may not read the doctype or it has
+/// no `mobile_uuid` field.
 Future<Map<String, dynamic>?> lookupByMobileUuid(
   FrappeClient client,
   String doctype,
@@ -225,7 +226,11 @@ Future<Map<String, dynamic>?> lookupByMobileUuid(
         e is FrappeException && isGatewayStatus(e.statusCode)) {
       throw NetworkError(message: '$e');
     }
-    return null;
+    final failure = e is FrappeException ? e : null;
+    throw ServerRejection(
+      status: failure?.statusCode ?? 500,
+      rawBody: failure?.responseBodyRaw ?? jsonEncode({'message': '$e'}),
+    );
   }
 }
 

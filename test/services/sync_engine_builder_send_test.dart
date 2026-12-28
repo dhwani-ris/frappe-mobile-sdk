@@ -116,13 +116,18 @@ void main() {
       expect(found?['name'], 'C-1');
     });
 
-    test('not there, or the doctype has no such field', () async {
+    test('not there', () async {
       expect(await lookUp((_) async => json(200, '{"message":[]}')), isNull);
-      expect(
-        await lookUp((_) async => json(417, '{"exc_type":"ValidationError"}')),
-        isNull,
-      );
     });
+
+    for (final status in [403, 417, 500]) {
+      test('a question refused with $status is not "none"', () async {
+        await expectLater(
+          lookUp((_) async => json(status, '{"exc_type":"SomeError"}')),
+          throwsA(isA<ServerRejection>().having((e) => e.status, '', status)),
+        );
+      });
+    }
 
     test('an unreachable or restarting server is not an answer', () async {
       await expectLater(

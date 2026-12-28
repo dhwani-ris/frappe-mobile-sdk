@@ -483,6 +483,10 @@ class PushEngine {
   Future<void> _process(OutboxRow row, {bool mergeAttempted = false}) async {
     await outboxDao.markInFlight(row.id);
     try {
+      if (await _isCreateOfDeleted(row)) {
+        await db.delete('outbox', where: 'id = ?', whereArgs: [row.id]);
+        return;
+      }
       await _requireSaveSentBefore(row);
       row = await _asUpdateIfCreated(row);
       if (row.operation == OutboxOperation.delete && !await _isOnServer(row)) {
@@ -493,17 +497,21 @@ class PushEngine {
       final local = row.operation == OutboxOperation.insert
           ? await _localCopyOf(row)
           : null;
-      // For a create that was tried before, [_beginAttempt] left a base only if
-      // the user has saved the document since. No timestamps are compared,
-      // because the device clock can be moved.
-      final base = local?.base;
       if (local != null && await _adoptEarlierCreate(row, local)) return;
       final sent = await _dispatchOnce(row);
-      if (base != null && isResolvedExisting(sent.response)) {
-        // An earlier create arrived after the lookup above. The server has the
-        // version from before the edit.
-        await _sendEditOfCreated(row, sent.response['name'] as String, base);
-        return;
+      if (isResolvedExisting(sent.response)) {
+        // An earlier try to create it arrived although its reply did not. With
+        // a base, the user has saved the document since, so the server has the
+        // version from before that. Read here, because the user may have saved
+        // during the attempt. No timestamps are compared, because the device
+        // clock can be moved.
+        final base = (await _docColumns(row, const [
+          'push_base_payload',
+        ]))['push_base_payload'];
+        if (base is String && base.isNotEmpty) {
+          await _sendEditOfCreated(row, sent.response['name'] as String, base);
+          return;
+        }
       }
       final requeued = await _writeBack(
         row,
@@ -615,6 +623,22 @@ class PushEngine {
     );
   }
 
+  /// Whether [row] would create a document that the user has deleted since. Its
+  /// DELETE asks the server whether an earlier try has arrived
+  /// ([_isOnServer]), so nothing is created only to be deleted.
+  Future<bool> _isCreateOfDeleted(OutboxRow row) async {
+    if (row.operation != OutboxOperation.insert) return false;
+    if (serverLookupByUuid == null) return false;
+    final queued = await outboxDao.findByMobileUuid(
+      doctype: row.doctype,
+      mobileUuid: row.mobileUuid,
+    );
+    return queued.any(
+      (r) =>
+          r.operation == OutboxOperation.delete && r.state != OutboxState.done,
+    );
+  }
+
   /// A document saved again while its INSERT was in flight has a second INSERT
   /// row, because a row in flight takes no more edits. [ResponseWriteback]
   /// turns it into an UPDATE. This covers one that an older version left behind:
@@ -638,6 +662,10 @@ class PushEngine {
 
   /// Finds the document that a DELETE is for when its create got no reply.
   /// False when the server does not have it: there is nothing to delete then.
+  ///
+  /// Throws when the server cannot say, so that the DELETE stays in the queue.
+  /// Counted as "not there", it would leave the document on the server and
+  /// forget about it.
   Future<bool> _isOnServer(OutboxRow row) async {
     final lookup = serverLookupByUuid;
     if (lookup == null) return true;
@@ -646,13 +674,22 @@ class PushEngine {
     ]))['server_name'];
     if (known is String && known.isNotEmpty) return true;
 
-    final serverName = (await lookup(row.doctype, row.mobileUuid))?['name'];
     // A create that was on its way when the user deleted the document, and
-    // failed, must not be sent again.
+    // failed, must not be sent again. Before the lookup, which can fail too.
     await outboxDao.cancelWaitingCreate(
       doctype: row.doctype,
       mobileUuid: row.mobileUuid,
     );
+    Object? serverName;
+    try {
+      serverName = (await lookup(row.doctype, row.mobileUuid))?['name'];
+    } on ServerRejection {
+      final decision = idempotencyStrategy.pick(
+        await metaResolver(row.doctype),
+      );
+      // Without the field, no answer will ever come.
+      if (decision.hasMobileUuidField) rethrow;
+    }
     if (serverName is! String || serverName.isEmpty) return false;
     await db.update(
       await metaDao.tableNameFor(row.doctype),
@@ -728,8 +765,7 @@ class PushEngine {
     // A pull may have found the document already, and stored its name.
     var serverName = local.serverName;
     if (serverName == null || serverName.isEmpty) {
-      final found = await serverLookupByUuid?.call(row.doctype, row.mobileUuid);
-      serverName = found?['name'] as String?;
+      serverName = (await _findCreated(row))?['name'] as String?;
     }
     if (serverName == null || serverName.isEmpty) return false;
 
@@ -751,18 +787,46 @@ class PushEngine {
     if (requeued) {
       _rerunRequested = true;
     } else {
-      // The pull may be past this document. Skipped if the user saved again.
-      await PullApply.applyPage(
-        db: db,
-        parentMeta: await metaResolver(row.doctype),
-        parentTable: await metaDao.tableNameFor(row.doctype),
-        childMetasByFieldname: await _childMetasFor(
-          await metaResolver(row.doctype),
-        ),
-        rows: [created],
-      );
+      // The pull may be past this document.
+      final meta = await metaResolver(row.doctype);
+      final parentTable = await metaDao.tableNameFor(row.doctype);
+      final childMetas = await _childMetasFor(meta);
+      await db.transaction((txn) async {
+        final stored = await txn.query(
+          parentTable,
+          columns: ['sync_status'],
+          where: 'mobile_uuid = ?',
+          whereArgs: [row.mobileUuid],
+          limit: 1,
+        );
+        // Not when the user has saved it again or a submit still waits. The
+        // pull would mark such a document as a conflict, and it is none.
+        if (stored.firstOrNull?['sync_status'] != 'synced') return;
+        await PullApply.applyPageInTxn(
+          txn: txn,
+          parentMeta: meta,
+          parentTable: parentTable,
+          childMetasByFieldname: childMetas,
+          rows: [created],
+        );
+      });
     }
     return true;
+  }
+
+  /// Asks the server for the document that an earlier try to create [row] may
+  /// have made. A server that refuses the question, for example because the user
+  /// may create a record but not read it, counts as "none": the create would
+  /// wait for ever otherwise.
+  Future<Map<String, dynamic>?> _findCreated(OutboxRow row) async {
+    try {
+      return await serverLookupByUuid?.call(row.doctype, row.mobileUuid);
+    } on ServerRejection catch (e) {
+      sdkLog(
+        'PushEngine: cannot look up ${row.doctype}/${row.mobileUuid} — $e',
+      );
+      return null;
+    }
   }
 
   Future<Map<String, dynamic>> _fetchCreated(
@@ -1249,10 +1313,7 @@ class PushEngine {
             decision.level == IdempotencyLevel.preRetryGetCheck &&
             serverLookupByUuid != null &&
             (lastTransient is NetworkError || lastTransient is TimeoutError)) {
-          final existing = await serverLookupByUuid!(
-            row.doctype,
-            row.mobileUuid,
-          );
+          final existing = await _findCreated(row);
           if (existing != null) return asResolvedExisting(existing);
         }
         return await send(method, payload, local.serverName);
@@ -1316,10 +1377,8 @@ class PushEngine {
     // Fallback: error didn't carry the name and we're not in L1. Try the
     // mobile_uuid lookup if the consumer wired it; otherwise re-raise so
     // the row goes to `failed` and the user can decide.
-    if (serverLookupByUuid != null) {
-      final existing = await serverLookupByUuid!(row.doctype, row.mobileUuid);
-      if (existing != null) return asResolvedExisting(existing);
-    }
+    final existing = await _findCreated(row);
+    if (existing != null) return asResolvedExisting(existing);
     throw err;
   }
 
@@ -1466,6 +1525,12 @@ class PushEngine {
         <String, Object?>{
           for (final e in merged.entries)
             if (tableCols.contains(e.key)) e.key: e.value,
+          // A Link from the server holds a name there, not the uuid of a record
+          // on this device. Read as one, it would block the document for ever.
+          for (final e in merged.entries)
+            if (tableCols.contains('${e.key}__is_local') &&
+                e.value != ours.first[e.key])
+              '${e.key}__is_local': 0,
           'modified': theirs['modified'],
           'mobile_uuid': row.mobileUuid,
           // A value taken from the server is no edit by the user. If the reply

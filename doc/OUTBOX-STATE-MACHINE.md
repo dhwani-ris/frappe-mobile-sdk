@@ -88,6 +88,10 @@ The server may have the record. `docs__<doctype>.sync_attempts` is above 0 then,
 | found | deleted since | Sends the DELETE to the record it found. |
 | not found | deleted since | Finishes the row. Nothing is sent. |
 | not found | still there | Sends the create again. |
+| the server refuses the question | deleted since | Keeps the DELETE, with the server's reason. A doctype without a `mobile_uuid` field cannot be asked: finishes the row. |
+| the server refuses the question | still there | Sends the create again, because the user may be allowed to create but not to read. |
+
+A create is not sent when a DELETE of the same record waits behind it. The DELETE then asks the server as above.
 
 `push_base_payload` holds what the server was sent, so the merge can tell the user's changes from the server's. A value that two attempts sent differently is marked as unknown there, and the device's value wins. An attempt that was refused at the first try does not count.
 
