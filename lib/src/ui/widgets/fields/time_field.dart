@@ -4,6 +4,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_form_builder/flutter_form_builder.dart';
 import 'package:intl/intl.dart';
+import '../../../utils/translate.dart';
 import '../../../utils/date_helpers.dart';
 import 'base_field.dart';
 import 'field_helpers.dart';
@@ -50,7 +51,7 @@ class TimeField extends BaseField {
       decoration:
           style?.decoration ??
           InputDecoration(
-            hintText: field.placeholder ?? 'Select time',
+            hintText: field.placeholder ?? sdkTr('Select time'),
             border: const OutlineInputBorder(),
             filled: field.readOnly,
             fillColor: field.readOnly ? Colors.grey[200] : null,

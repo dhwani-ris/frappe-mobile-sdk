@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_form_builder/flutter_form_builder.dart';
 import 'base_field.dart';
+import '../../../utils/translate.dart';
 
 /// Default country code (India)
 const String _defaultDialCode = '+91';
@@ -68,10 +69,10 @@ class PhoneField extends BaseField {
   String? _validate(dynamic stored) {
     final raw = stored?.toString().trim() ?? '';
     if (raw.isEmpty) {
-      return field.reqd ? '${field.displayLabel} is required' : null;
+      return field.reqd ? sdkTr('{0} is required', [field.displayLabel]) : null;
     }
     if (_digitsOnly(raw).length < 10) {
-      return 'Please enter a valid 10-digit mobile number';
+      return sdkTr('Please enter a valid 10-digit mobile number');
     }
     return null;
   }
@@ -102,7 +103,7 @@ class PhoneField extends BaseField {
           decoration:
               style?.decoration ??
               InputDecoration(
-                hintText: field.placeholder ?? 'Enter mobile number',
+                hintText: field.placeholder ?? sdkTr('Enter mobile number'),
                 prefixText: '$_defaultDialCode ',
                 border: const OutlineInputBorder(),
                 filled: field.readOnly,

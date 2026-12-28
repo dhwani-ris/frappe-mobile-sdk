@@ -70,6 +70,11 @@ class RestHelper {
   String? _apiSecret;
   String? _bearerToken;
 
+  /// Sent as `Accept-Language`, so that the server words its messages in it.
+  /// With a token, Frappe picks the language before it knows the user, so the
+  /// language on their User record is not enough.
+  String? language;
+
   http.Client get client => _client;
 
   RestHelper(
@@ -108,7 +113,10 @@ class RestHelper {
   }
 
   Map<String, String> _getHeaders({bool includeAuth = true}) {
-    final headers = <String, String>{'Accept': 'application/json'};
+    final headers = <String, String>{
+      'Accept': 'application/json',
+      'Accept-Language': ?language,
+    };
 
     if (!includeAuth) {
       return headers;

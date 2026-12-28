@@ -1,5 +1,6 @@
 import '../../../models/doc_field.dart';
 import '../../../models/doc_type_meta.dart';
+import '../../../utils/translate.dart';
 
 /// Resolves a Link value to the linked document's title. Hosts inject this so
 /// the widget layer never reaches for a service singleton.
@@ -67,7 +68,7 @@ List<DocField> childListViewFields(DocTypeMeta? meta) {
 /// The field's label, falling back to its fieldname.
 String childLabelFor(String fieldname, DocTypeMeta? meta) {
   final label = _childField(fieldname, meta)?.label;
-  if (label != null && label.trim().isNotEmpty) return label.trim();
+  if (label != null && label.trim().isNotEmpty) return sdkTr(label.trim());
   return fieldname;
 }
 
@@ -97,7 +98,7 @@ Future<String?> childCellText(
   }
   if (f != null && f.fieldtype == 'Check') {
     final v = value.toString().trim();
-    return (v == '1' || v.toLowerCase() == 'true') ? 'Yes' : 'No';
+    return (v == '1' || v.toLowerCase() == 'true') ? sdkTr('Yes') : sdkTr('No');
   }
   if (f != null && (f.fieldtype == 'Date' || f.fieldtype == 'Datetime')) {
     // Raw ISO is not a value to put in front of an operator.
@@ -118,9 +119,9 @@ Future<String?> childCellText(
     // absolute local path from an offline pick, or a `pending:<id>` marker.
     // None of them is text to show an operator — surface a filename.
     final raw = value.toString().trim();
-    if (raw.startsWith('pending:')) return 'Attached (not yet synced)';
+    if (raw.startsWith('pending:')) return sdkTr('Attached (not yet synced)');
     final name = raw.split('?').first.split('/').last.trim();
-    return name.isEmpty ? 'Attached' : name;
+    return name.isEmpty ? sdkTr('Attached') : name;
   }
   return value.toString();
 }
@@ -191,5 +192,5 @@ Future<String> resolveChildRowTitle(
     final t = await childCellText(key, row[key], meta, resolveTitle);
     if (t != null && t.isNotEmpty) return '${childLabelFor(key, meta)}: $t';
   }
-  return 'Row #${index + 1}';
+  return sdkTr('Row #{0}', [index + 1]);
 }

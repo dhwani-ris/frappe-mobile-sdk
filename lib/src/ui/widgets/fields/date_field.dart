@@ -4,6 +4,7 @@ import 'package:intl/intl.dart';
 import '../../../utils/date_helpers.dart';
 import 'base_field.dart';
 import 'field_helpers.dart';
+import '../../../utils/translate.dart';
 
 /// Widget for Date field type
 class DateField extends BaseField {
@@ -31,7 +32,7 @@ class DateField extends BaseField {
       decoration:
           style?.decoration ??
           InputDecoration(
-            hintText: field.placeholder ?? 'Select date',
+            hintText: field.placeholder ?? sdkTr('Select date'),
             border: const OutlineInputBorder(),
             filled: field.readOnly,
             fillColor: field.readOnly ? Colors.grey[200] : null,

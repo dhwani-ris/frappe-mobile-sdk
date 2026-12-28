@@ -23,6 +23,7 @@ import 'field_helpers.dart';
 // showFullScreenImageProvider) so image attachments open exactly like
 // ImageField previews, with the same auth headers.
 import 'image_field.dart';
+import '../../../utils/translate.dart';
 
 /// Normalises the result of `FilePicker.pickFiles()` across the file_picker
 /// major versions this SDK supports (`>=11.0.2 <14.0.0`).
@@ -340,11 +341,11 @@ class AttachField extends BaseField {
         final isImage = displaySource != null && _isImage(displaySource);
         final hasViewable = isServer || isLocalFile;
         final label = !hasValue
-            ? 'Select file'
+            ? sdkTr('Select file')
             : (displaySource != null
                   ? _getFileName(displaySource)
                   : (isPendingUnresolved
-                        ? 'Pending upload…'
+                        ? sdkTr('Pending upload…')
                         : _getFileName(current)));
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -385,7 +386,7 @@ class AttachField extends BaseField {
                                 // this replaced, only quieter.
                                 _notify(
                                   messenger,
-                                  'Only the first file was attached.',
+                                  sdkTr('Only the first file was attached.'),
                                 );
                               }
                               final picked = File(path);
@@ -459,7 +460,9 @@ class AttachField extends BaseField {
                               );
                               _notify(
                                 messenger,
-                                'Upload failed — the file was not attached.',
+                                sdkTr(
+                                  'Upload failed — the file was not attached.',
+                                ),
                               );
                             } on AttachmentTooLargeException catch (e) {
                               // Refused before staging, so nothing to clean up.
@@ -473,10 +476,14 @@ class AttachField extends BaseField {
                                 isTerminalAttachmentError(e)
                                     // The server refused it outright; a retry
                                     // cannot help, so do not imply otherwise.
-                                    ? 'The server rejected this file, so it was '
-                                          'not attached.'
-                                    : 'Could not attach the file. Check your '
-                                          'connection and storage permissions.',
+                                    ? sdkTr(
+                                        'The server rejected this file, so it was '
+                                        'not attached.',
+                                      )
+                                    : sdkTr(
+                                        'Could not attach the file. Check your '
+                                        'connection and storage permissions.',
+                                      ),
                               );
                             }
                           }
@@ -496,7 +503,7 @@ class AttachField extends BaseField {
                 // to replace via discard-then-pick.
                 if (hasValue && enabled && !field.readOnly)
                   IconButton(
-                    tooltip: 'Remove attachment',
+                    tooltip: sdkTr('Remove attachment'),
                     icon: const Icon(Icons.close),
                     onPressed: () async {
                       // Clear FIRST. The user's action must take effect even if
@@ -555,7 +562,7 @@ class AttachField extends BaseField {
                 padding: const EdgeInsets.only(top: 4.0),
                 child: Text(
                   isPendingUnresolved
-                      ? 'Attached — pending upload'
+                      ? sdkTr('Attached — pending upload')
                       : (displaySource ?? current),
                   style: TextStyle(fontSize: 12, color: Colors.grey[600]),
                   maxLines: 1,
@@ -717,7 +724,7 @@ class _AttachViewButtonState extends State<_AttachViewButton> {
     if (isLocal) {
       final result = await OpenFilex.open(url);
       if (result.type != ResultType.done && mounted) {
-        _showError('Could not open file: ${result.message}');
+        _showError(sdkTr('Could not open file: {0}', [result.message]));
       }
       return;
     }
@@ -784,24 +791,27 @@ class _AttachViewButtonState extends State<_AttachViewButton> {
       }
       final result = await OpenFilex.open(target.path);
       if (result.type != ResultType.done && mounted) {
-        _showError('Could not open file: ${result.message}');
+        _showError(sdkTr('Could not open file: {0}', [result.message]));
       }
     } on TimeoutException {
       await _deleteQuietly(target);
       if (mounted) {
-        _showError('Download timed out. Check your connection and try again.');
+        _showError(
+          sdkTr('Download timed out. Check your connection and try again.'),
+        );
       }
     } on _AttachmentTooLarge {
       await _deleteQuietly(target);
       if (mounted) {
         _showError(
-          'File is too large to open on this device '
-          '(limit ${maxDownloadBytes ~/ (1024 * 1024)} MB).',
+          sdkTr('File is too large to open on this device (limit {0} MB).', [
+            maxDownloadBytes ~/ (1024 * 1024),
+          ]),
         );
       }
     } catch (e) {
       await _deleteQuietly(target);
-      if (mounted) _showError('Could not open file: $e');
+      if (mounted) _showError(sdkTr('Could not open file: {0}', [e]));
     } finally {
       if (widget.httpClient == null) client.close();
       if (mounted) setState(() => _busy = false);
@@ -839,7 +849,7 @@ class _AttachViewButtonState extends State<_AttachViewButton> {
     }
     return IconButton(
       icon: Icon(widget.isImage ? Icons.visibility : Icons.open_in_new),
-      tooltip: widget.isImage ? 'View' : 'Open',
+      tooltip: widget.isImage ? sdkTr('View') : sdkTr('Open'),
       onPressed: _open,
     );
   }

@@ -6,6 +6,7 @@ import '../../../services/mobile_creation_capture.dart';
 import '../../../utils/mobile_creation_stamp.dart';
 import '../screen_helpers.dart';
 import 'child_table_cells.dart';
+import '../../../utils/translate.dart';
 
 /// Preserves the identity/system columns a child form does not render (e.g.
 /// `mobile_uuid`, `name`) from the pre-edit [original] row onto the
@@ -101,7 +102,9 @@ class ChildTableField extends StatelessWidget {
                 // "assaying_parameters" instead of "Assaying Parameters".
                 // `??` also cannot catch a label that is present but empty or
                 // zero-width, which `displayLabel` handles.
-                field.displayLabel.isEmpty ? 'Table' : field.displayLabel,
+                field.displayLabel.isEmpty
+                    ? sdkTr('Table')
+                    : sdkTr(field.displayLabel),
                 style: Theme.of(context).textTheme.titleMedium,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
@@ -115,7 +118,7 @@ class ChildTableField extends StatelessWidget {
               TextButton.icon(
                 onPressed: () => _showAddRowDialog(context, listValue),
                 icon: const Icon(Icons.add, size: 20),
-                label: const Text('Add Row'),
+                label: Text(sdkTr('Add Row')),
               ),
           ],
         ),
@@ -129,7 +132,7 @@ class ChildTableField extends StatelessWidget {
             ),
             child: Center(
               child: Text(
-                'No records added',
+                sdkTr('No records added'),
                 style: TextStyle(color: Colors.grey.shade600),
               ),
             ),
@@ -326,7 +329,7 @@ class ChildTableField extends StatelessWidget {
       if (context.mounted) {
         // Original called the bare `SnackBar(content: Text(...))` with no
         // backgroundColor — preserve that neutral styling explicitly.
-        showStatusSnackBar(context, 'Error loading form: $e');
+        showStatusSnackBar(context, sdkTr('Error loading form: {0}', [e]));
       }
       return;
     }
@@ -356,7 +359,7 @@ class ChildTableField extends StatelessWidget {
       useSafeArea: true,
       builder: (ctx) => _ChildTableSheet(
         notice: _noticeFor(null),
-        title: 'Add ${field.options}',
+        title: sdkTr('Add {0}', [sdkTr(field.options ?? '')]),
         childMeta: childMeta!,
         initialData: null,
         isEdit: false,
@@ -425,7 +428,7 @@ class ChildTableField extends StatelessWidget {
       if (context.mounted) {
         // Original called the bare `SnackBar(content: Text(...))` with no
         // backgroundColor — preserve that neutral styling explicitly.
-        showStatusSnackBar(context, 'Error loading form: $e');
+        showStatusSnackBar(context, sdkTr('Error loading form: {0}', [e]));
       }
       return;
     }
@@ -437,7 +440,9 @@ class ChildTableField extends StatelessWidget {
       useSafeArea: true,
       builder: (ctx) => _ChildTableSheet(
         notice: _noticeFor(rowData),
-        title: isReadOnly ? 'View ${field.options}' : 'Edit ${field.options}',
+        title: isReadOnly
+            ? sdkTr('View {0}', [sdkTr(field.options ?? '')])
+            : sdkTr('Edit {0}', [sdkTr(field.options ?? '')]),
         childMeta: childMeta!,
         initialData: rowData,
         isEdit: !isReadOnly,
@@ -606,7 +611,7 @@ class _ChildTableSheetState extends State<_ChildTableSheet> {
                       TextButton.icon(
                         onPressed: () => widget.onRemove!(),
                         icon: const Icon(Icons.delete_outline, size: 20),
-                        label: const Text('Remove'),
+                        label: Text(sdkTr('Remove')),
                         style: TextButton.styleFrom(
                           foregroundColor: Colors.red,
                         ),
@@ -619,12 +624,12 @@ class _ChildTableSheetState extends State<_ChildTableSheet> {
                     if (widget.isReadOnly)
                       TextButton(
                         onPressed: () => Navigator.pop(context),
-                        child: const Text('Close'),
+                        child: Text(sdkTr('Close')),
                       )
                     else ...[
                       TextButton(
                         onPressed: () => Navigator.pop(context),
-                        child: const Text('Cancel'),
+                        child: Text(sdkTr('Cancel')),
                       ),
                       const SizedBox(width: 8),
                       FilledButton.icon(
@@ -643,7 +648,7 @@ class _ChildTableSheetState extends State<_ChildTableSheet> {
                                   ),
                                 ),
                               ),
-                        label: const Text('Save'),
+                        label: Text(sdkTr('Save')),
                       ),
                     ],
                   ],

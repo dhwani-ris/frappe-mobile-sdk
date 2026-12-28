@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_form_builder/flutter_form_builder.dart';
 import 'base_field.dart';
+import '../../../utils/translate.dart';
 
 /// Widget for Check (Boolean) field type
 class CheckField extends BaseField {
@@ -36,7 +37,7 @@ class CheckField extends BaseField {
       name: field.fieldname ?? '',
       initialValue: initialValue,
       enabled: enabled && !field.readOnly,
-      title: Text(field.placeholder ?? field.displayLabel),
+      title: Text(sdkTr(field.placeholder ?? field.displayLabel)),
       onChanged: (val) {
         if (val != null) {
           onChanged?.call(val ? 1 : 0);

@@ -57,7 +57,7 @@ class NumericField extends BaseField {
                     ? int.tryParse(value!)
                     : double.tryParse(value!);
                 if (numValue == null) {
-                  return 'Please enter a valid number';
+                  return sdkTr('Please enter a valid number');
                 }
               }
               if (field.rejectsAsNegative(value)) {

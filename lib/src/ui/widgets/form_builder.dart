@@ -2560,7 +2560,7 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
           // The first offender per table is enough to steer the operator there.
           out[name] =
               '${field.displayLabel} '
-              'Row #${i + 1}: '
+              '${sdkTr('Row #{0}', [i + 1])}: '
               '${sdkTr('{0} is required', [cf.displayLabel])}';
           break;
         }
