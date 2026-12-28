@@ -81,6 +81,58 @@ void main() {
         expect(data['region'], 'North');
       });
 
+      testWidgets('a stored value stays behind a Link that is fetched itself', (
+        tester,
+      ) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: FrappeFormBuilder(
+                meta: DocTypeMeta.fromJson(const {
+                  'name': 'Order',
+                  'fields': [
+                    {
+                      'fieldname': 'customer',
+                      'fieldtype': 'Link',
+                      'options': 'Customer',
+                    },
+                    {
+                      'fieldname': 'territory',
+                      'fieldtype': 'Link',
+                      'options': 'Territory',
+                      'fetch_from': 'customer.territory',
+                    },
+                    {
+                      'fieldname': 'manager',
+                      'fieldtype': 'Data',
+                      'fetch_from': 'territory.manager',
+                      'fetch_if_empty': 1,
+                    },
+                  ],
+                }),
+                mode: mode,
+                initialData: const {
+                  'name': 'ORD-1',
+                  'customer': 'CUST-1',
+                  'territory': 'Old',
+                  'manager': 'typed by the user',
+                },
+                fetchLinkedDocument: (doctype, _) async => doctype == 'Customer'
+                    ? {'territory': 'New'}
+                    : {'manager': 'from the master'},
+                registerSubmit: (s) => submit = s,
+                onSubmit: (data) => saved = data,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        submit();
+        await tester.pumpAndSettle();
+        expect(saved['territory'], 'New');
+        expect(saved['manager'], 'typed by the user');
+      });
+
       testWidgets('an empty one is filled, and 0 in a number field is empty', (
         tester,
       ) async {

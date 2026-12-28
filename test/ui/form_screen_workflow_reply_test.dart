@@ -52,6 +52,9 @@ void main() {
   /// Builds the reply to `apply_workflow` from the saved document.
   late Object? Function(Map<String, dynamic> doc) reply;
   late int docstatusAfter;
+
+  /// A field that the server changes with the action.
+  late String notesAfter;
   late FrappeClient client;
 
   setUp(() async {
@@ -67,6 +70,7 @@ void main() {
     };
     writes = [];
     docstatusAfter = 0;
+    notesAfter = 'kept';
     reply = (doc) => {'message': doc};
     fx = await OfflinePushFixture.create([_meta]);
     fx.fetch = (_, _) async => {...stored};
@@ -109,6 +113,7 @@ void main() {
           stored = {
             ...stored,
             'workflow_state': 'Approved',
+            'notes': notesAfter,
             'docstatus': docstatusAfter,
             'modified': '2026-01-01 11:00:00.000000',
           };
@@ -135,7 +140,11 @@ void main() {
   void Function()? submit;
 
   /// Opens the document and taps Approve.
-  Future<void> approve(WidgetTester tester, {OfflineRepository? repo}) async {
+  Future<void> approve(
+    WidgetTester tester, {
+    OfflineRepository? repo,
+    FormBuilderMode mode = FormBuilderMode.legacy,
+  }) async {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -150,6 +159,7 @@ void main() {
             ),
             repository: repo ?? fx.repo,
             api: client,
+            mode: mode,
             registerSubmit: (t) => submit = t,
           ),
         ),
@@ -251,23 +261,27 @@ void main() {
     });
   }
 
-  testWidgets('an edit saved after the action keeps the new state', (
-    tester,
-  ) async {
-    await approve(tester);
-    await tester.enterText(find.byType(TextField).first, 'second');
-    await settle(tester);
-    submit!();
-    await settle(tester);
+  for (final mode in FormBuilderMode.values) {
+    testWidgets('${mode.name}: an edit saved after the action builds on the '
+        'returned document', (tester) async {
+      notesAfter = 'from the server';
+      await approve(tester, mode: mode);
+      expect(find.text('from the server'), findsOneWidget);
+      await tester.enterText(find.byType(TextField).first, 'second');
+      await settle(tester);
+      submit!();
+      await settle(tester);
 
-    expect(await queue(tester), ['UPDATE:pending']);
-    expect((await local(tester))['workflow_state'], 'Approved');
-    await sync(tester);
-    expect([for (final c in fx.calls) c.$1], ['PUT']);
-    expect(stored['title'], 'second');
-    expect(stored['workflow_state'], 'Approved');
-    expect(await queue(tester), isEmpty);
-  });
+      expect(await queue(tester), ['UPDATE:pending']);
+      expect((await local(tester))['workflow_state'], 'Approved');
+      await sync(tester);
+      expect([for (final c in fx.calls) c.$1], ['PUT']);
+      expect(stored['title'], 'second');
+      expect(stored['workflow_state'], 'Approved');
+      expect(stored['notes'], 'from the server');
+      expect(await queue(tester), isEmpty);
+    });
+  }
 
   // What should happen to an edit that was not sent yet is an open question.
   // This only says that it did not change by accident.
@@ -336,19 +350,23 @@ void main() {
       );
     });
 
-    testWidgets('an edit saved after the action builds on the returned '
-        'document', (tester) async {
-      await approve(tester, repo: online);
-      await tester.enterText(find.byType(TextField).first, 'second');
-      await settle(tester);
-      submit!();
-      await settle(tester);
+    for (final mode in FormBuilderMode.values) {
+      testWidgets('${mode.name}: an edit saved after the action builds on the '
+          'returned document', (tester) async {
+        notesAfter = 'from the server';
+        await approve(tester, repo: online, mode: mode);
+        await tester.enterText(find.byType(TextField).first, 'second');
+        await settle(tester);
+        submit!();
+        await settle(tester);
 
-      final (method, body) = writes.single;
-      expect(method, 'PUT');
-      expect(body['title'], 'second');
-      expect(body['workflow_state'], 'Approved');
-      expect(body['modified'], '2026-01-01 11:00:00.000000');
-    });
+        final (method, body) = writes.single;
+        expect(method, 'PUT');
+        expect(body['title'], 'second');
+        expect(body['workflow_state'], 'Approved');
+        expect(body['notes'], 'from the server');
+        expect(body['modified'], '2026-01-01 11:00:00.000000');
+      });
+    }
   });
 }
