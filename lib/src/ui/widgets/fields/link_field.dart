@@ -15,6 +15,7 @@ import '../../../utils/sdk_log.dart';
 import '../../../utils/uuid_pattern.dart';
 import 'field_helpers.dart';
 import 'searchable_select.dart';
+import '../../../utils/translate.dart';
 
 /// Widget for Link field type with cached options
 class LinkField extends BaseField {
@@ -103,7 +104,9 @@ class LinkField extends BaseField {
       final tap = dropdownFullTap(
         style?.decoration ??
             InputDecoration(
-              hintText: field.placeholder ?? 'Select ${field.displayLabel}',
+              hintText:
+                  field.placeholder ??
+                  sdkTr('Select {0}', [field.displayLabel]),
               border: const OutlineInputBorder(),
               filled: field.readOnly,
               fillColor: field.readOnly ? Colors.grey[200] : null,
@@ -178,7 +181,7 @@ class LinkField extends BaseField {
       initialValue: value?.toString() ?? field.defaultValue ?? '',
       enabled: enabled && !field.readOnly,
       decoration: InputDecoration(
-        hintText: field.placeholder ?? 'Enter ${field.displayLabel}',
+        hintText: field.placeholder ?? sdkTr('Enter {0}', [field.displayLabel]),
         border: const OutlineInputBorder(),
         filled: field.readOnly,
         fillColor: field.readOnly ? Colors.grey[200] : null,
@@ -700,7 +703,7 @@ class _LinkFieldDropdownState extends State<_LinkFieldDropdown> {
         decoration:
             widget.style?.decoration?.copyWith(errorText: widget.errorText) ??
             InputDecoration(
-              hintText: 'Loading...',
+              hintText: sdkTr('Loading...'),
               errorText: widget.errorText,
               border: const OutlineInputBorder(),
               suffixIcon: const SizedBox(
@@ -721,7 +724,13 @@ class _LinkFieldDropdownState extends State<_LinkFieldDropdown> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   ),
                   const SizedBox(width: 8),
-                  Text('Loading...', style: TextStyle(color: Colors.grey[600])),
+                  Flexible(
+                    child: Text(
+                      sdkTr('Loading...'),
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: Colors.grey[600]),
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -742,8 +751,10 @@ class _LinkFieldDropdownState extends State<_LinkFieldDropdown> {
       // Humanized, not the raw fieldname: this hint is user-facing and used to
       // read "Select diagnostic_framework first".
       final hint = isWaiting
-          ? 'Select ${DocField.humanizeFieldname(_dependentFieldName)} first'
-          : 'No options available';
+          ? sdkTr('Select {0} first', [
+              sdkTr(DocField.humanizeFieldname(_dependentFieldName)),
+            ])
+          : sdkTr('No options available');
       return DropdownButtonFormField<String>(
         key: ValueKey('${widget.field.fieldname}_empty_$isWaiting'),
         initialValue: null,
@@ -766,7 +777,7 @@ class _LinkFieldDropdownState extends State<_LinkFieldDropdown> {
                   : IconButton(
                       icon: const Icon(Icons.refresh),
                       onPressed: _loadOptions,
-                      tooltip: 'Refresh options',
+                      tooltip: sdkTr('Refresh options'),
                     ),
             ),
         items: [
@@ -803,7 +814,8 @@ class _LinkFieldDropdownState extends State<_LinkFieldDropdown> {
       multiSelect: false,
       enabled: widget.enabled && !widget.field.readOnly,
       hintText:
-          widget.field.placeholder ?? 'Search ${widget.field.displayLabel}...',
+          widget.field.placeholder ??
+          sdkTr('Search {0}...', [widget.field.displayLabel]),
       labelText: widget.style?.decoration?.labelText,
       errorText: widget.errorText,
       pickerMode:

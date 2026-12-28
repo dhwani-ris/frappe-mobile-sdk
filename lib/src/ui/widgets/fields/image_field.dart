@@ -18,6 +18,7 @@ import '../pending_field_work.dart';
 import 'base_field.dart';
 import 'field_helpers.dart';
 import 'media_resolve_builder.dart';
+import '../../../utils/translate.dart';
 
 /// Shows [image] full-screen in a zoomable, dismissible viewer with a dark
 /// scrim and a close (X) button. Pinch-zoom / pan via [InteractiveViewer];
@@ -66,7 +67,7 @@ void showFullScreenImageProvider(BuildContext context, ImageProvider image) {
                 shape: const CircleBorder(),
                 child: IconButton(
                   icon: const Icon(Icons.close, color: Colors.white),
-                  tooltip: 'Close',
+                  tooltip: sdkTr('Close'),
                   onPressed: () => Navigator.of(dialogContext).pop(),
                 ),
               ),
@@ -321,9 +322,11 @@ class ImageField extends BaseField {
         _notify(
           messenger,
           isTerminalAttachmentError(e)
-              ? 'The server rejected this photo, so it was not attached.'
-              : 'Could not attach the photo. Check your connection and '
-                    'storage permissions.',
+              ? sdkTr('The server rejected this photo, so it was not attached.')
+              : sdkTr(
+                  'Could not attach the photo. Check your connection and '
+                  'storage permissions.',
+                ),
         );
       }
       return false;
@@ -354,7 +357,7 @@ class ImageField extends BaseField {
     // this path returned false with NO log at all.
     sdkLog('ImageField: could not store the picked file ${file.path}');
     if (messenger != null) {
-      _notify(messenger, 'Upload failed — the photo was not attached.');
+      _notify(messenger, sdkTr('Upload failed — the photo was not attached.'));
     }
     return false;
   }
@@ -471,10 +474,12 @@ class ImageField extends BaseField {
     }
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
+        SnackBar(
           content: Text(
-            'Restored the photo taken before the app restarted. '
-            'Tap the camera again to replace it.',
+            sdkTr(
+              'Restored the photo taken before the app restarted. '
+              'Tap the camera again to replace it.',
+            ),
           ),
         ),
       );
@@ -683,15 +688,17 @@ class ImageField extends BaseField {
                                       );
                                       _notify(
                                         messenger,
-                                        'Could not open the gallery. Check photo '
-                                        'permissions in Settings.',
+                                        sdkTr(
+                                          'Could not open the gallery. Check photo '
+                                          'permissions in Settings.',
+                                        ),
                                       );
                                     }
                                   })
                                 : null,
                             icon: const Icon(Icons.photo_library),
-                            label: const Text(
-                              'Gallery',
+                            label: Text(
+                              sdkTr('Gallery'),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                             ),
@@ -760,15 +767,17 @@ class ImageField extends BaseField {
                                       );
                                       _notify(
                                         messenger,
-                                        'Could not open the camera. Check camera '
-                                        'permissions in Settings.',
+                                        sdkTr(
+                                          'Could not open the camera. Check camera '
+                                          'permissions in Settings.',
+                                        ),
                                       );
                                     }
                                   })
                                 : null,
                             icon: const Icon(Icons.camera_alt),
-                            label: const Text(
-                              'Camera',
+                            label: Text(
+                              sdkTr('Camera'),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                             ),
@@ -785,7 +794,7 @@ class ImageField extends BaseField {
                           !field.readOnly) ...[
                         const SizedBox(width: 8),
                         IconButton(
-                          tooltip: 'Remove photo',
+                          tooltip: sdkTr('Remove photo'),
                           icon: const Icon(Icons.close),
                           // Off while a pick is landing: its own didChange would
                           // race this clear.

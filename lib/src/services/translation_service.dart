@@ -164,6 +164,7 @@ class TranslationService {
   }
 
   /// Set the active language. Reads SQLite cache only — **no network call**.
+  /// From here on the server answers in it too (`Accept-Language`).
   ///
   /// Safe to call before login (app startup, locale restore) without triggering
   /// a 403.  Callers that want a background network refresh after confirming an
@@ -175,6 +176,7 @@ class TranslationService {
   Future<void> setLocale(String lang) async {
     if (lang.isEmpty) return;
     _currentLang = lang;
+    _client?.rest.language = lang;
     await loadFromCache(lang);
   }
 
@@ -260,6 +262,7 @@ class TranslationService {
     _clearGeneration++; // must come before _cache.clear() so in-flight paths see it
     _cache.clear();
     _currentLang = 'en';
+    _client?.rest.language = null;
     // Notify listeners so any active UI re-translates against the reset
     // ('en') locale instead of showing the logged-out session's strings.
     if (!_changedController.isClosed) _changedController.add(null);

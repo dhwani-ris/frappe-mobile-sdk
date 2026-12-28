@@ -3,6 +3,7 @@ import 'package:flutter_form_builder/flutter_form_builder.dart';
 import '../../../utils/data_option_validation.dart';
 import 'base_field.dart';
 import 'field_helpers.dart';
+import '../../../utils/translate.dart';
 
 /// How close to `maxLength` the input must get before the character counter
 /// is revealed. Below this the counter stays hidden so the field matches the
@@ -61,7 +62,7 @@ class DataField extends BaseField {
             filled: field.readOnly,
             fillColor: field.readOnly ? Colors.grey[200] : null,
             helperText: isPhone
-                ? 'Must include country code (e.g., +91 for India)'
+                ? sdkTr('Must include country code (e.g., +91 for India)')
                 : null,
             helperMaxLines: 2,
           ),
@@ -113,7 +114,9 @@ class DataField extends BaseField {
           final trimmed = value.trim();
           // Check if it starts with + (required by Frappe)
           if (!trimmed.startsWith('+')) {
-            return 'Phone number must start with country code (e.g., +91)';
+            return sdkTr(
+              'Phone number must start with country code (e.g., +91)',
+            );
           }
           // Remove + and common formatting characters for validation
           final cleaned = trimmed
@@ -121,7 +124,7 @@ class DataField extends BaseField {
               .replaceAll(RegExp(r'[\s\-\(\)]'), '');
           // Country code (1-3 digits) + phone number (7-12 digits) = 8-15 total digits
           if (!RegExp(r'^[0-9]{8,15}$').hasMatch(cleaned)) {
-            return 'Please enter a valid phone number with country code';
+            return sdkTr('Please enter a valid phone number with country code');
           }
         }
         // Data with options Email / Phone / Name / URL: the server's checks.

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../../database/entities/link_option_entity.dart';
 import 'link_remote_search.dart';
+import '../../../utils/translate.dart';
 
 class SearchableSelectDialog extends StatefulWidget {
   final List<LinkOptionEntity> options;
@@ -106,7 +107,7 @@ class _SearchableSelectDialogState extends State<SearchableSelectDialog> {
     final error = _remote?.error;
 
     return AlertDialog(
-      title: Text(widget.title ?? 'Select Options'),
+      title: Text(widget.title ?? sdkTr('Select Options')),
       contentPadding: const EdgeInsets.only(top: 16.0),
       content: SizedBox(
         width: double.maxFinite,
@@ -120,7 +121,7 @@ class _SearchableSelectDialogState extends State<SearchableSelectDialog> {
               ),
               child: TextField(
                 decoration: InputDecoration(
-                  hintText: 'Search...',
+                  hintText: sdkTr('Search...'),
                   prefixIcon: const Icon(Icons.search),
                   border: OutlineInputBorder(
                     borderRadius: BorderRadius.circular(8.0),
@@ -142,7 +143,7 @@ class _SearchableSelectDialogState extends State<SearchableSelectDialog> {
             if (error != null)
               TextButton(
                 onPressed: () => _remote?.retry(_searchQuery),
-                child: const Text('Search failed. Tap to retry'),
+                child: Text(sdkTr('Search failed. Tap to retry')),
               ),
             const Divider(),
             Expanded(
@@ -181,12 +182,12 @@ class _SearchableSelectDialogState extends State<SearchableSelectDialog> {
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
-          child: Text(widget.multiSelect ? 'Cancel' : 'Close'),
+          child: Text(widget.multiSelect ? sdkTr('Cancel') : sdkTr('Close')),
         ),
         if (widget.multiSelect)
           ElevatedButton(
             onPressed: () => Navigator.of(context).pop(_selected),
-            child: const Text('Done'),
+            child: Text(sdkTr('Done')),
           ),
       ],
     );

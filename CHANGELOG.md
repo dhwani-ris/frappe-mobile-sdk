@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **More of the SDK's own words can be translated.** The photo, attachment, date, link, search, number, phone and child table fields now go through `sdkTr`. An app gives its translations with `FrappeTranslations.setDelegate`. Without one, the texts are as before.
+
+### Fixed
+
+- **Messages of the server come in the language of the app.** With a token, Frappe chooses the language before it knows the user, so a refusal came in the site's language whatever the user had set. The SDK now sends `Accept-Language` with the language given to `sdk.translations.setLocale`, or the user's own after sign-in.
+
 ### Changed
 
 - **Online-first Link pickers search the server, so every record of a large target is reachable.**

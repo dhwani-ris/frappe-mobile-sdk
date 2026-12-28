@@ -3,6 +3,7 @@ import '../../../database/entities/link_option_entity.dart';
 import 'link_field_picker_mode.dart';
 import 'link_remote_search.dart';
 import 'searchable_select_dialog.dart';
+import '../../../utils/translate.dart';
 
 /// Reusable searchable select widget for Frappe Link options.
 ///
@@ -296,8 +297,10 @@ class _SearchableSelectState extends State<SearchableSelect> {
                 hintText:
                     widget.hintText ??
                     (widget.multiSelect
-                        ? (hasValue ? 'Add more...' : 'Select options...')
-                        : 'Select...'),
+                        ? (hasValue
+                              ? sdkTr('Add more...')
+                              : sdkTr('Select options...'))
+                        : sdkTr('Select...')),
                 isDense: true,
                 contentPadding: const EdgeInsets.symmetric(
                   horizontal: 12,
@@ -369,8 +372,10 @@ class _SearchableSelectState extends State<SearchableSelect> {
                 hintText:
                     widget.hintText ??
                     (widget.multiSelect
-                        ? (hasValue ? 'Add more...' : 'Search & select...')
-                        : 'Search...'),
+                        ? (hasValue
+                              ? sdkTr('Add more...')
+                              : sdkTr('Search & select...'))
+                        : sdkTr('Search...')),
                 prefixIcon: const Icon(Icons.search, size: 20),
                 isDense: true,
                 contentPadding: const EdgeInsets.symmetric(
@@ -433,7 +438,7 @@ class _SearchableSelectState extends State<SearchableSelect> {
               child: InkWell(
                 onTap: () => _remote?.retry(_search),
                 child: Text(
-                  'Search failed. Tap to retry',
+                  sdkTr('Search failed. Tap to retry'),
                   style: TextStyle(
                     fontSize: 13,
                     color: Theme.of(context).colorScheme.error,
@@ -446,7 +451,9 @@ class _SearchableSelectState extends State<SearchableSelect> {
             Padding(
               padding: const EdgeInsets.only(top: 8),
               child: Text(
-                searching ? 'Searching...' : 'No matching options',
+                searching
+                    ? sdkTr('Searching...')
+                    : sdkTr('No matching options'),
                 style: TextStyle(fontSize: 13, color: Colors.grey[600]),
               ),
             ),
