@@ -158,6 +158,27 @@ void main() {
       });
     }
   });
+  test('a form gets rows of its own, which an app can cast as before', () {
+    final typed = <String, dynamic>{
+      'rows': <Map<String, dynamic>>[
+        {'item': 'one'},
+      ],
+      'decoded': <dynamic>[
+        {'item': 'one'},
+      ],
+      'picked': <String>['a'],
+      'title': 't',
+    };
+    final own = withOwnRows(typed);
+    expect(own, typed);
+    for (final key in ['rows', 'decoded']) {
+      ((own[key] as List).single as Map)['name'] = 'r1';
+      expect((typed[key] as List).single, {'item': 'one'});
+    }
+    expect(own['rows'], isA<List<Map<String, dynamic>>>());
+    expect(own['picked'], isA<List<String>>());
+  });
+
   group('the server names of saved rows', () {
     List<Object?> names(List<Map<String, Object?>> sent, List<Object?> stored) {
       final payload = <String, Object?>{'rows': sent};

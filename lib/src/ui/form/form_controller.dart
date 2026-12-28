@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import '../../models/doc_field.dart';
 import '../../models/doc_type_meta.dart';
 import '../../models/session_user.dart';
+import '../../utils/create_attempts.dart' show withOwnRows;
 import '../../utils/data_option_validation.dart';
 import '../../utils/depends_on_evaluator.dart';
 import '../../utils/doc_identity.dart';
@@ -142,7 +143,8 @@ class FormController extends ChangeNotifier {
   };
 
   // ── construction helpers ────────────────────────────────────────────────
-  void _seedDefaults(Map<String, dynamic>? initialData) {
+  void _seedDefaults(Map<String, dynamic>? hostData) {
+    final initialData = hostData == null ? null : withOwnRows(hostData);
     if (initialData != null) {
       for (final k in _stdEvalFields) {
         // Seed on a NON-NULL value, not on key presence. `{'docstatus': null}`

@@ -498,6 +498,32 @@ void main() {
         expect((site.doc!['title'], site.doc!['code']), ('B', 'X'));
       });
 
+      testWidgets('the same for a record created here, whose rows had no name '
+          'yet', (tester) async {
+        await prepare(tester);
+        final before = jsonEncode({
+          'title': 'A',
+          'code': 'old',
+          'items': [
+            {'label': 'one'},
+          ],
+        });
+        Document copy() => onDevice(jsonDecode(before) as Map<String, dynamic>);
+        final first = copy();
+        await open(tester, mode, document: first);
+        await type(tester, 1, 'X');
+        await save(tester);
+        final name = ((site.doc!['items'] as List).single as Map)['name'];
+        expect(jsonEncode(first.data), before);
+
+        await open(tester, mode, document: copy());
+        await type(tester, 0, 'B');
+        await save(tester);
+        expect((site.doc!['title'], site.doc!['code']), ('B', 'X'));
+        final sent = (site.log.last.$2['items'] as List).single as Map;
+        expect(sent['name'], name);
+      });
+
       testWidgets('two documents with the same values are still two', (
         tester,
       ) async {
@@ -705,6 +731,37 @@ void main() {
       });
     }
 
+    testWidgets('nor when offline mode is switched on while it runs', (
+      tester,
+    ) async {
+      final meta = _visit(submittable: true);
+      await prepare(tester, meta: meta);
+      site.doc = {'name': 'V-1', 'title': 'A', 'docstatus': 0, 'modified': 'm'};
+      final offlineMode = OfflineModeNotifier(
+        const OfflineMode(enabled: false, isPersisted: true),
+      );
+      await open(
+        tester,
+        mode,
+        meta: meta,
+        document: onServer(),
+        syncService: SyncService(
+          site.client,
+          online,
+          fx.db,
+          offlineModeNotifier: offlineMode,
+        ),
+      );
+      await type(tester, 1, 'X');
+      final reply = Completer<void>();
+      site.hold = reply.future;
+      await save(tester);
+      offlineMode.value = const OfflineMode(enabled: true, isPersisted: true);
+      reply.complete();
+      await settle(tester);
+      expect((site.doc!['code'], site.doc!['docstatus']), ('X', 0));
+    });
+
     testWidgets('one that is not in online mode itself never changed how the '
         'form saves: the document is submitted', (tester) async {
       final meta = _visit(submittable: true);
@@ -888,6 +945,32 @@ void main() {
       final row = await tester.runAsync(() => fx.row('docs__visit', _uuid));
       expect((row!['title'], row['code']), ('synced', 'typed'));
     });
+
+    for (final (what, first, second) in [
+      ('emptied', null, ''),
+      ('set back to its first value', 'old', 'old'),
+    ]) {
+      testWidgets('and a value that is $what in a second local save stays so', (
+        tester,
+      ) async {
+        await prepare(tester);
+        Document doc(String? code) => Document(
+          localId: _uuid,
+          doctype: 'Visit',
+          serverId: 'V-1',
+          data: {'name': 'V-1', 'title': 'A', 'code': ?code, 'modified': 'm'},
+          modified: 0,
+        );
+        await open(tester, mode, repository: fx.repo, document: doc(first));
+        await type(tester, 1, 'X');
+        await open(tester, mode, repository: fx.repo, document: doc('synced'));
+        await save(tester);
+        await type(tester, 1, second);
+        await save(tester);
+        final row = await tester.runAsync(() => fx.row('docs__visit', _uuid));
+        expect(row!['code'] ?? '', second);
+      });
+    }
 
     testWidgets('a host may rebuild when the controller changes', (
       tester,

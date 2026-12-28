@@ -20,6 +20,24 @@ Object? _copy(Object? value) => switch (value) {
   _ => value,
 };
 
+/// [values] with child rows of its own, so that a form can change them
+/// ([nameSavedRows]) and the host's document stays as it is.
+///
+/// A list keeps its type as far as an app can rely on it: a handler may cast
+/// one to `List<Map<String, dynamic>>`.
+Map<String, dynamic> withOwnRows(Map<String, dynamic> values) => {
+  for (final e in values.entries)
+    e.key: switch (e.value) {
+      final List<Map<String, dynamic>> rows => [
+        for (final row in rows) {...row},
+      ],
+      final List<Object?> list when list.any((v) => v is Map) => [
+        for (final v in list) v is Map<String, dynamic> ? {...v} : v,
+      ],
+      final Object? value => value,
+    },
+};
+
 /// Gives the child rows in [payload] the names that the server gave them in
 /// [saved].
 ///
@@ -50,7 +68,7 @@ void nameSavedRows(
       try {
         row['name'] = there['name'];
       } on UnsupportedError {
-        // A constant row from the host stays as it is.
+        // A constant row from an app's handler stays as it is.
       }
     }
   }

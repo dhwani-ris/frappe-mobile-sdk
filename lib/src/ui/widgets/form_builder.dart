@@ -14,6 +14,7 @@ import '../../services/link_option_service.dart';
 import '../../services/link_field_coordinator.dart';
 import '../../models/session_user.dart';
 import '../../sync/three_way_merge.dart';
+import '../../utils/create_attempts.dart' show withOwnRows;
 import '../../utils/date_helpers.dart';
 import '../../utils/depends_on_evaluator.dart';
 import '../../utils/doc_identity.dart';
@@ -626,7 +627,7 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
     super.initState();
     _formKey = GlobalKey<FormBuilderState>();
 
-    _formData.addAll(widget.initialData ?? {});
+    _formData.addAll(withOwnRows(widget.initialData ?? {}));
     _seedDefaults();
 
     _prefetchChildRowMeta();
@@ -2061,7 +2062,7 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
       _formKey = GlobalKey<FormBuilderState>();
       _formData.clear();
       if (widget.initialData != null) {
-        _formData.addAll(widget.initialData!);
+        _formData.addAll(withOwnRows(widget.initialData!));
       }
       _seedDefaults();
       if (widget.linkOptionService != null && widget.useLinkFieldCoordinator) {

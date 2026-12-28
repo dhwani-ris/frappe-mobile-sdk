@@ -440,14 +440,14 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
   bool _workflowLoading = false;
   Map<String, dynamic>? _workflowUpdatedDocData;
 
-  /// The document as the server returned it to the last save or workflow action
-  /// on this screen, null before the first one. The next save builds on it, and
-  /// sends its `modified`.
+  /// The document after the last save or workflow action on this screen, as the
+  /// server returned it or as the device stored it. Null before the first one.
+  /// The next save builds on it, and sends its `modified`.
   Map<String, dynamic>? _savedDocData;
 
-  /// The form's values in the last save that reached the server. The form still
-  /// shows them, so the next save must not send one back over a value that the
-  /// server has changed since.
+  /// The form's values in the last save that succeeded. The form still shows
+  /// them, so the next save must not send one back over a value that has changed
+  /// since.
   Map<String, dynamic>? _lastSubmitted;
 
   /// The name of a document that this screen has created from a record of the
@@ -1338,7 +1338,6 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
     Map<String, dynamic> saved,
   ) async {
     if (!meta.isSubmittable) return saved;
-    if (_savedByName) return saved;
     if ((int.tryParse('${saved['docstatus'] ?? 0}') ?? 0) != 0) return saved;
     final submitted = await widget.api!.document.submitDocument(
       meta.name,
@@ -1457,6 +1456,9 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
     // The table for a copy would make the next start clean up after offline
     // mode.
     final keepsCopy = !_savedByName;
+    // The same screens leave a draft. Both are read before the first wait,
+    // because offline mode can be switched on meanwhile.
+    final submits = keepsCopy;
 
     try {
       if (serverFirst) {
@@ -1502,12 +1504,13 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
               result['name']?.toString() ?? result['docname']?.toString();
           createdServerName = serverName;
           if (serverName != null) {
-            final merged = await _submitIfDraft(meta, {
+            var merged = {
               ...payload,
               'docstatus': 0,
               ...result,
               'name': serverName,
-            });
+            };
+            if (submits) merged = await _submitIfDraft(meta, merged);
             if (isEditingExistingDoc) {
               // Collapses lineage: attach server_name to the existing
               // docs__ row, drop the failed outbox row, then apply
@@ -1559,7 +1562,7 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
             _savedDocData = saved;
             _lastSubmitted = copyOfValues(payload);
           }
-          saved = await _submitIfDraft(meta, saved);
+          if (submits) saved = await _submitIfDraft(meta, saved);
           if (stillShown()) _savedDocData = saved;
           if (keepsCopy) {
             await _storeCopy(
@@ -1611,10 +1614,15 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
         payload['mobile_uuid'] = mobileUuid;
         await widget.repository.saveDocument(doctype: meta.name, data: payload);
       } else {
-        await widget.repository.saveDocument(
-          doctype: meta.name,
-          data: {...withChanges(payload), 'mobile_uuid': document.localId},
-        );
+        final saved = {
+          ...withChanges(payload),
+          'mobile_uuid': document.localId,
+        };
+        await widget.repository.saveDocument(doctype: meta.name, data: saved);
+        if (stillShown()) {
+          _savedDocData = saved;
+          _lastSubmitted = copyOfValues(payload);
+        }
       }
 
       if (mounted) {
