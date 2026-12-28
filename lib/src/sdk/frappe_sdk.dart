@@ -426,6 +426,9 @@ class FrappeSDK {
     final inFlight = _initInFlight;
     if (inFlight != null) return inFlight.future;
     final completer = Completer<void>();
+    // Only a caller that joins listens to it. This caller gets the error from
+    // the rethrow, and without `ignore` it would also show up as unhandled.
+    completer.future.ignore();
     _initInFlight = completer;
     try {
       await _doInitialize(autoRestoreAndSync);

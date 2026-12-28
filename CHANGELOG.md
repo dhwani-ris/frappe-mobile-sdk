@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An error of `FrappeSDK.initialize()` that the app caught was raised a second time as unhandled**, so crash reporting recorded a crash that the app had handled.
 - **`__user`, `user` and `user_fullname` defaults resolved to null in the SDK's own screens.** `DocumentListScreen`, `FrappeFormRenderer` and `MobileHomeScreen` opened forms without the signed-in user. `FrappeFormRenderer` and `MobileHomeScreen` now pass `FrappeSDK.sessionUser`; a host building `DocumentListScreen` itself passes `sessionUser:`. A child-table row form now gets the parent form's `sessionUser` and `roundNumbersOnSave`, so a new row's own defaults resolve too.
 - **A shrunk photo's copy was left on the device.** The shrink writes it to a `downscaled_` folder next to the picked file. The image field now removes that folder as soon as the photo is in the attachment store (uploaded, kept for the queue, refused or failed); the field's value and the uploaded file are the attachment-store copy, so neither is touched. A host that calls `downscalePickedImage` directly owns the folder.
 - The doc comments of `readCappedMediaBody` and `FormScreenStyle` are back on their own declarations; one had been left above `mediaFetchRequest`. No code change.
