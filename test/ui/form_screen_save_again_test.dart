@@ -27,7 +27,10 @@ DocTypeMeta _visit({bool submittable = false}) => DocTypeMeta(
 final _item = DocTypeMeta(
   name: 'Visit Item',
   isTable: true,
-  fields: [DocField(fieldname: 'label', fieldtype: 'Data', label: 'Label')],
+  fields: [
+    DocField(fieldname: 'label', fieldtype: 'Data', label: 'Label'),
+    DocField(fieldname: 'amount', fieldtype: 'Currency', label: 'Amount'),
+  ],
 );
 
 const _uuid = '7b0a4c1e-6f0e-4f57-9a53-1c2d3e4f5a6b';
@@ -177,6 +180,7 @@ void main() {
     void Function(FormController)? onController,
     SyncService? syncService,
     FieldChangeHandler? onFieldChange,
+    ValueChanged<bool>? onDirty,
   }) async {
     await tester.pumpWidget(
       MaterialApp(
@@ -192,6 +196,7 @@ void main() {
             onControllerReady: onController,
             syncService: syncService,
             onFieldChange: onFieldChange,
+            onFormDirtyChanged: onDirty,
           ),
         ),
       ),
@@ -463,17 +468,28 @@ void main() {
       testWidgets('the host rebuilds with a copy from before the save: the '
           'next save still builds on what was saved', (tester) async {
         await prepare(tester);
-        site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
-        final before = {...site.doc!};
+        site.doc = {
+          'name': 'V-1',
+          'title': 'A',
+          'code': 'old',
+          'modified': 'm0',
+          'items': [
+            {'name': 'r1', 'label': 'one'},
+          ],
+        };
+        final before = jsonEncode(site.doc);
+        // Decoded each time, so the rows are equal but not the same.
         Document copy() => Document(
           localId: _uuid,
           doctype: 'Visit',
           serverId: 'V-1',
-          data: {...before},
+          data: jsonDecode(before) as Map<String, dynamic>,
           modified: 0,
         );
         await open(tester, mode, document: copy());
         await type(tester, 1, 'X');
+        await open(tester, mode, document: copy());
+        expect(find.text('X'), findsOneWidget);
         await save(tester);
         await open(tester, mode, document: copy());
         expect(find.text('X'), findsOneWidget);
@@ -587,6 +603,25 @@ void main() {
     expect(sent.first['name'], name);
   });
 
+  testWidgets('a copy of a record is a new record, although it still has the '
+      'name of the first in its values', (tester) async {
+    await prepare(tester);
+    await open(
+      tester,
+      FormBuilderMode.legacy,
+      document: onDevice(const {
+        'name': 'V-0',
+        'title': 'the first',
+        'modified': 'm0',
+        'mobile_uuid': 'uuid-of-the-first',
+      }),
+    );
+    await type(tester, 0, 'the copy');
+    await save(tester);
+    expect(site.methods, ['POST']);
+    expect(site.log.single.$2['mobile_uuid'], _uuid);
+  });
+
   // As the SDK's own screens open it. In online mode `isOnline` is false.
   group('online mode with a SyncService', () {
     const mode = FormBuilderMode.legacy;
@@ -647,20 +682,44 @@ void main() {
       expect((site.doc!['code'], site.doc!['docstatus']), ('Y', 0));
     });
 
-    testWidgets('a document that only has its name in the data is updated, '
-        'not created again', (tester) async {
-      await prepare(tester);
-      site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
+    for (final localId in [_uuid, 'V-1']) {
+      testWidgets('a document that only has its name in the data is updated, '
+          'not created again, local id $localId', (tester) async {
+        await prepare(tester);
+        site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
+        await open(
+          tester,
+          mode,
+          document: Document(
+            localId: localId,
+            doctype: 'Visit',
+            data: {...site.doc!},
+            modified: 0,
+          ),
+          syncService: sync(),
+        );
+        await type(tester, 1, 'X');
+        await save(tester);
+        expect(site.methods, ['PUT']);
+        expect(site.doc!['code'], 'X');
+      });
+    }
+
+    testWidgets('one that is not in online mode itself never changed how the '
+        'form saves: the document is submitted', (tester) async {
+      final meta = _visit(submittable: true);
+      await prepare(tester, meta: meta);
+      site.doc = {'name': 'V-1', 'title': 'A', 'docstatus': 0, 'modified': 'm'};
       await open(
         tester,
         mode,
-        document: onDevice({...site.doc!}),
-        syncService: sync(),
+        meta: meta,
+        document: onServer(),
+        syncService: SyncService(site.client, online, fx.db),
       );
       await type(tester, 1, 'X');
       await save(tester);
-      expect(site.methods, ['PUT']);
-      expect(site.doc!['code'], 'X');
+      expect((site.doc!['code'], site.doc!['docstatus']), ('X', 1));
     });
 
     testWidgets('nothing is kept on the device: a local table would start the '
@@ -737,6 +796,79 @@ void main() {
         (site.doc!['title'], site.doc!['code']),
         ('from the next one', 'typed'),
       );
+    });
+
+    testWidgets('an empty field that a sync has filled is not emptied again', (
+      tester,
+    ) async {
+      await prepare(tester);
+      site.doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'};
+      await open(tester, mode, document: onServer());
+      await type(tester, 0, 'typed');
+      site.doc!.addAll({
+        'code': 'from a sync',
+        'items': [
+          {'name': 'r1', 'label': 'one'},
+        ],
+      });
+      await open(tester, mode, document: onServer());
+      await save(tester);
+      expect((site.doc!['title'], site.doc!['code']), ('typed', 'from a sync'));
+      expect([for (final r in site.doc!['items'] as List) r['name']], ['r1']);
+    });
+
+    testWidgets('a document without a value for its table is not edited', (
+      tester,
+    ) async {
+      await prepare(tester);
+      Document doc(String id, String title) => Document(
+        localId: id,
+        doctype: 'Visit',
+        serverId: id,
+        data: {'name': id, 'title': title, 'modified': 'm'},
+        modified: 0,
+      );
+      final dirty = <bool>[];
+      await open(tester, mode, document: doc('V-1', 'A'), onDirty: dirty.add);
+      await open(tester, mode, document: doc('V-2', 'B'), onDirty: dirty.add);
+      expect(dirty, everyElement(isFalse));
+      await open(tester, mode, document: doc('V-2', 'C'), onDirty: dirty.add);
+      expect(find.text('C'), findsOneWidget);
+    });
+
+    testWidgets('a row keeps its name when the server fills in its amount', (
+      tester,
+    ) async {
+      await prepare(tester);
+      site
+        ..doc = {'name': 'V-1', 'title': 'A', 'modified': 'm0'}
+        ..hook = (doc) {
+          for (final r in doc['items'] as List? ?? const []) {
+            (r as Map)['amount'] = 200.0;
+          }
+        };
+      late FormController form;
+      await open(
+        tester,
+        mode,
+        document: onServer(),
+        onController: (c) => form = c,
+      );
+      form.setValue('items', [
+        {'label': 'one', 'amount': null},
+      ]);
+      await settle(tester);
+      await save(tester);
+      final name = ((site.doc!['items'] as List).single as Map)['name'];
+      form.setValue('items', [
+        for (final r in form.getValue('items') as List)
+          {...r as Map<String, dynamic>},
+        {'label': 'two', 'amount': null},
+      ]);
+      await settle(tester);
+      await save(tester);
+      final sent = (site.log.last.$2['items'] as List).cast<Map>();
+      expect(sent.first['name'], name);
     });
 
     testWidgets('and in offline mode the local save does not set back what a '

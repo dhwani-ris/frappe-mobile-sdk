@@ -456,14 +456,19 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
 
   String? get _serverName {
     final known = widget.document?.serverId ?? _createdName;
-    if (known != null) return known;
-    // A host may have built the document from a server record without giving it
-    // the name. Sent as new, it would make a second one.
+    if (known != null || !_savedByName) return known;
     final name = widget.document?.data['name'];
-    return name is String && name.isNotEmpty && name != widget.document!.localId
-        ? name
-        : null;
+    return name is String && name.isNotEmpty ? name : null;
   }
+
+  /// Whether the saves of this host in online mode went through
+  /// [OfflineRepository.saveDocument] up to 2.0.0-beta.5, because its
+  /// SyncService is in online mode too. That updated the document by the `name`
+  /// in its values, left a submittable one a draft and kept no copy on the
+  /// device. Hosts rely on it. For the others, a `name` in the values can be
+  /// that of the record they were copied from.
+  bool get _savedByName =>
+      widget.syncService != null && !widget.syncService!.offlineMode.enabled;
 
   late CreateAttempts _createAttempts = CreateAttempts(
     stored: widget.document?.data,
@@ -606,7 +611,7 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
         if (s.isEmpty) return '0';
         return (s == '1' || s.toLowerCase() == 'true') ? '1' : '0';
       }
-      return v?.toString().trim() ?? '';
+      return isBlankFieldValue(null, v) ? '' : v.toString().trim();
     }
 
     for (final f in meta.fields) {
@@ -1333,9 +1338,7 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
     Map<String, dynamic> saved,
   ) async {
     if (!meta.isSubmittable) return saved;
-    // With a SyncService, a save in online mode has always left the document a
-    // draft. A submit cannot be undone, so that stays.
-    if (widget.syncService != null) return saved;
+    if (_savedByName) return saved;
     if ((int.tryParse('${saved['docstatus'] ?? 0}') ?? 0) != 0) return saved;
     final submitted = await widget.api!.document.submitDocument(
       meta.name,
@@ -1368,16 +1371,23 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
     final lastSubmitted = _lastSubmitted;
     final attempts = _createAttempts;
     // The document as the user leaves it: what they changed over what it is now.
-    Map<String, dynamic> withChanges(Map<String, dynamic> values) => {
-      ...current,
-      ...lastSubmitted == null
-          ? values
-          : ThreeWayMerge.mergeFields(
-              base: lastSubmitted,
-              ours: values,
-              theirs: current,
-            ),
-    };
+    Map<String, dynamic> withChanges(Map<String, dynamic> values) {
+      if (lastSubmitted == null) return {...current, ...values};
+      // The form holds a blank for a field that never had a value. That is no
+      // change.
+      final ours = {...values};
+      dropBlanksNotLoaded(ours, loaded: lastSubmitted, meta: meta);
+      return {
+        ...values,
+        ...current,
+        ...ThreeWayMerge.mergeFields(
+          base: lastSubmitted,
+          ours: ours,
+          theirs: current,
+        ),
+      };
+    }
+
     bool stillShown() =>
         widget.meta.name == meta.name &&
         widget.document?.localId == document?.localId;
@@ -1444,10 +1454,9 @@ class _FormScreenState extends State<FormScreen> with WidgetsBindingObserver {
     // is false whenever offline mode is off.
     final serverFirst =
         !widget.repository.offlineMode.enabled && widget.api != null;
-    // With a SyncService, a save in online mode has never left a copy on the
-    // device. The table for it would make the next start clean up after offline
+    // The table for a copy would make the next start clean up after offline
     // mode.
-    final keepsCopy = widget.syncService == null;
+    final keepsCopy = !_savedByName;
 
     try {
       if (serverFirst) {

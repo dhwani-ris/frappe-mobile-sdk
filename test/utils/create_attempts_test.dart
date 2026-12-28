@@ -158,4 +158,75 @@ void main() {
       });
     }
   });
+  group('the server names of saved rows', () {
+    List<Object?> names(List<Map<String, Object?>> sent, List<Object?> stored) {
+      final payload = <String, Object?>{'rows': sent};
+      nameSavedRows(payload, saved: {'rows': stored}, meta: meta);
+      return [for (final r in payload['rows'] as List) (r as Map)['name']];
+    }
+
+    test('go to the rows, also when the server has filled them in', () {
+      expect(
+        names(
+          [
+            {'item': 'one', 'amount': null},
+            {'item': 'two', 'amount': 0},
+          ],
+          const [
+            {'name': 'r1', 'item': 'one', 'amount': 200},
+            {'name': 'r2', 'item': 'two', 'amount': 300},
+          ],
+        ),
+        ['r1', 'r2'],
+      );
+    });
+
+    test('never go to another row when the server has sorted them', () {
+      // The first one alone could be either.
+      expect(
+        names(
+          [
+            {'item': 'one', 'amount': null},
+            {'item': 'one', 'amount': 5},
+          ],
+          const [
+            {'name': 'r2', 'item': 'one', 'amount': 5},
+            {'name': 'r1', 'item': 'one', 'amount': 0},
+          ],
+        ),
+        [null, null],
+      );
+    });
+
+    test('are left alone when a row has another one already', () {
+      expect(
+        names(
+          [
+            {'name': 'r1', 'item': 'one'},
+            {'item': 'one', 'amount': null},
+          ],
+          const [
+            {'name': 'r2', 'item': 'one', 'amount': 5},
+            {'name': 'r1', 'item': 'one', 'amount': 5},
+          ],
+        ),
+        ['r1', null],
+      );
+    });
+
+    test('are left out when the server has added or dropped a row', () {
+      expect(
+        names(
+          [
+            {'item': 'one'},
+          ],
+          const [
+            {'name': 'r1', 'item': 'one'},
+            {'name': 'r2', 'item': 'two'},
+          ],
+        ),
+        [null],
+      );
+    });
+  });
 }

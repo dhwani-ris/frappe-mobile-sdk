@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_form_builder/flutter_form_builder.dart';
@@ -14,6 +13,7 @@ import '../../constants/field_types.dart';
 import '../../services/link_option_service.dart';
 import '../../services/link_field_coordinator.dart';
 import '../../models/session_user.dart';
+import '../../sync/three_way_merge.dart';
 import '../../utils/date_helpers.dart';
 import '../../utils/depends_on_evaluator.dart';
 import '../../utils/doc_identity.dart';
@@ -2045,7 +2045,9 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
   @override
   void didUpdateWidget(FrappeFormBuilder oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final initialDataChanged = !mapEquals(
+    // Child rows included: a host may decode the same document again in every
+    // build, and that is no reason to forget what is typed or saved.
+    final initialDataChanged = !ThreeWayMerge.deepEquals(
       oldWidget.initialData,
       widget.initialData,
     );

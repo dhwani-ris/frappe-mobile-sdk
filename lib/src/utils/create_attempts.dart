@@ -36,13 +36,17 @@ void nameSavedRows(
     final stored = saved[f.fieldname];
     if (sent is! List || stored is! List) continue;
     if (sent.length != stored.length) continue;
+    // A row that the server has filled in further is still that row, unless the
+    // server has sorted the table: then another row differs too.
+    final sameOrder = [
+      for (var i = 0; i < sent.length; i++) _mayBeSame(sent[i], stored[i]),
+    ].every((same) => same);
     for (var i = 0; i < sent.length; i++) {
       final row = sent[i];
       final there = stored[i];
       if (row is! Map || there is! Map) continue;
       if (!isBlankFieldValue(null, row['name'])) continue;
-      // Not the same row: the server has sorted or changed the table.
-      if (!CreateAttempts._isOnServer(row, there)) continue;
+      if (!sameOrder && !CreateAttempts._isOnServer(row, there)) continue;
       try {
         row['name'] = there['name'];
       } on UnsupportedError {
@@ -50,6 +54,18 @@ void nameSavedRows(
       }
     }
   }
+}
+
+/// Whether [there] can be the stored [row]: no value that the user entered is
+/// another one there.
+bool _mayBeSame(Object? row, Object? there) {
+  if (row is! Map || there is! Map) return false;
+  final name = row['name'];
+  if (!isBlankFieldValue(null, name) && name != there['name']) return false;
+  return CreateAttempts._isOnServer({
+    for (final e in row.entries)
+      if (!isBlankFieldValue('Check', e.value)) e.key: e.value,
+  }, there);
 }
 
 /// What a form has sent of one new document.
