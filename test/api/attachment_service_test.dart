@@ -295,4 +295,53 @@ void main() {
       );
     });
   });
+
+  group('files with the same name', () {
+    // Frappe's upload_file buffers each upload in a file named after it.
+    // Two at once overwrite each other's bytes, or fail with a 500.
+    Future<int> mostAtOnce(List<String> names, {int failing = 0}) async {
+      var open = 0;
+      var most = 0;
+      var seen = 0;
+      final client = MockClient.streaming((req, stream) async {
+        await stream.drain<void>();
+        most = ++open > most ? open : most;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        open--;
+        return http.StreamedResponse(
+          Stream.value(
+            utf8.encode(
+              jsonEncode({
+                'message': {'file_url': '/files/x.jpg', 'name': 'FILE-1'},
+              }),
+            ),
+          ),
+          seen++ < failing ? 500 : 200,
+        );
+      });
+      final file = await _tempFile('hello', 'photo.jpg');
+      final uploads = [
+        for (final name in names)
+          // A service of its own each: the queue is shared by the whole app.
+          makeSvc(client)
+              .uploadFile(file, fileName: name)
+              .then((_) => true, onError: (_) => false),
+      ];
+      final sent = await Future.wait(uploads);
+      expect(sent.where((one) => one), hasLength(names.length - failing));
+      return most;
+    }
+
+    test('are sent one after the other', () async {
+      expect(await mostAtOnce(['photo.jpg', 'photo.jpg', 'photo.jpg']), 1);
+    });
+
+    test('are sent although the one before failed', () async {
+      expect(await mostAtOnce(['a.jpg', 'a.jpg', 'a.jpg'], failing: 1), 1);
+    });
+
+    test('do not hold up files with another name', () async {
+      expect(await mostAtOnce(['a.jpg', 'b.jpg', 'c.jpg']), 3);
+    });
+  });
 }
