@@ -558,7 +558,7 @@ class OfflineRepository {
         : _uuid.v4();
     final dataWithUuid = <String, dynamic>{...data, 'mobile_uuid': mobileUuid};
 
-    // Pre-resolve metas and the existing row BEFORE opening the write txn.
+    // Pre-resolve metas BEFORE opening the write txn.
     // Anything that queries via the outer Database while a txn is active
     // deadlocks (sqflite serializes ops through one queue, and the txn
     // holds it).
@@ -627,70 +627,71 @@ class OfflineRepository {
       );
     }
 
-    Map<String, Object?>? existing;
-    try {
-      final rows = await _database.rawDatabase.query(
-        tableName,
-        where: 'mobile_uuid = ?',
-        whereArgs: [mobileUuid],
-        limit: 1,
-      );
-      existing = rows.isEmpty ? null : rows.first;
-    } on DatabaseException catch (e, st) {
-      // Per-doctype table not provisioned yet — proceed with INSERT.
-      sdkLog(
-        'OfflineRepository.saveDocument: existing-row probe failed for '
-        '$doctype/$mobileUuid (table likely missing) — $e\n$st',
-      );
-      existing = null;
-    }
-
-    final op = (existing == null || existing['server_name'] == null)
-        ? OutboxOperation.insert
-        : OutboxOperation.update;
-
-    String? pushBase;
-    if (existing != null) {
-      final preserved = existing['push_base_payload'] as String?;
-      if (preserved != null) {
-        // Don't overwrite a base captured by an earlier edit (Invariant 6).
-        pushBase = preserved;
-      } else {
-        pushBase = jsonEncode({
-          ...PayloadSerializer.serializeForBase(existing, parentMeta),
-          for (final f in await _emptyChildTables(mobileUuid, parentMeta))
-            f: const [],
-        });
-      }
-    }
-
-    final existingServerName = existing?['server_name'] as String?;
-
-    // Carry Frappe's audit fields forward. LocalWriter's insert is
-    // `ConflictAlgorithm.replace`, so any column it doesn't emit is reset to
-    // NULL — and the form payload has no reason to round-trip `owner` /
-    // `creation` / `modified_by`. Without this, editing a previously-pulled
-    // doc would blank its `owner` and drop the row out of any `owner = <me>`
-    // filtered list. Values come only from the row already on disk (i.e. from
-    // the server, or from this device's own earlier save). Safe to read off
-    // `existing` because `reconcileParentTableForMeta` above has already added
-    // the columns.
-    //
-    // `modified_by` is deliberately EXCLUDED when the writer has a session
-    // user: this save's author is the current user, not whoever last touched
-    // the row, and carrying the stale value forward would win over the
-    // writer's stamp (highest precedence is `data`). With no session user we
-    // fall through to the old carry-forward so the on-disk value is preserved
-    // exactly as before.
-    final stampedBy = _localWriter.currentSessionUserId;
-    for (final col in serverAuditColumnNames) {
-      if (dataWithUuid.containsKey(col)) continue;
-      if (col == 'modified_by' && stampedBy != null) continue;
-      final v = existing?[col];
-      if (v != null) dataWithUuid[col] = v;
-    }
-
     await _database.rawDatabase.transaction((txn) async {
+      // Read in the same transaction as the write. A push that finishes in
+      // between would be undone: the row would lose its server name, and the
+      // next push would create the document a second time.
+      Map<String, Object?>? existing;
+      try {
+        final rows = await txn.query(
+          tableName,
+          where: 'mobile_uuid = ?',
+          whereArgs: [mobileUuid],
+          limit: 1,
+        );
+        existing = rows.isEmpty ? null : rows.first;
+      } on DatabaseException catch (e, st) {
+        // Per-doctype table not provisioned yet — proceed with INSERT.
+        sdkLog(
+          'OfflineRepository.saveDocument: existing-row probe failed for '
+          '$doctype/$mobileUuid (table likely missing) — $e\n$st',
+        );
+        existing = null;
+      }
+
+      final op = (existing == null || existing['server_name'] == null)
+          ? OutboxOperation.insert
+          : OutboxOperation.update;
+
+      String? pushBase;
+      if (existing != null) {
+        final preserved = existing['push_base_payload'] as String?;
+        if (preserved != null) {
+          // Don't overwrite a base captured by an earlier edit (Invariant 6).
+          pushBase = preserved;
+        } else {
+          pushBase = jsonEncode(
+            await PayloadSerializer.snapshotForBase(txn, existing, parentMeta),
+          );
+        }
+      }
+
+      final existingServerName = existing?['server_name'] as String?;
+
+      // Carry Frappe's audit fields forward. LocalWriter's insert is
+      // `ConflictAlgorithm.replace`, so any column it doesn't emit is reset to
+      // NULL — and the form payload has no reason to round-trip `owner` /
+      // `creation` / `modified_by`. Without this, editing a previously-pulled
+      // doc would blank its `owner` and drop the row out of any `owner = <me>`
+      // filtered list. Values come only from the row already on disk (i.e. from
+      // the server, or from this device's own earlier save). Safe to read off
+      // `existing` because `reconcileParentTableForMeta` above has already added
+      // the columns.
+      //
+      // `modified_by` is deliberately EXCLUDED when the writer has a session
+      // user: this save's author is the current user, not whoever last touched
+      // the row, and carrying the stale value forward would win over the
+      // writer's stamp (highest precedence is `data`). With no session user we
+      // fall through to the old carry-forward so the on-disk value is preserved
+      // exactly as before.
+      final stampedBy = _localWriter.currentSessionUserId;
+      for (final col in serverAuditColumnNames) {
+        if (dataWithUuid.containsKey(col)) continue;
+        if (col == 'modified_by' && stampedBy != null) continue;
+        final v = existing?[col];
+        if (v != null) dataWithUuid[col] = v;
+      }
+
       await _localWriter.writeParentInTxn(
         txn: txn,
         parentDoctype: doctype,
@@ -746,33 +747,6 @@ class OfflineRepository {
     });
 
     return mobileUuid;
-  }
-
-  /// The Table fields the stored document has no rows for. The push needs them
-  /// to tell a table the user emptied from one the device never had.
-  Future<List<String>> _emptyChildTables(
-    String mobileUuid,
-    DocTypeMeta parentMeta,
-  ) async {
-    final db = _database.rawDatabase;
-    final out = <String>[];
-    for (final f in parentMeta.fields) {
-      final name = f.fieldname;
-      final child = f.options;
-      if (name == null || child == null || child.isEmpty) continue;
-      if (!isChildTableFieldType(f.fieldtype)) continue;
-      final table = normalizeDoctypeTableName(child);
-      if (!await sqliteTableExists(db, table)) continue;
-      final rows = await db.query(
-        table,
-        columns: ['mobile_uuid'],
-        where: 'parent_uuid = ? AND parentfield = ?',
-        whereArgs: [mobileUuid, name],
-        limit: 1,
-      );
-      if (rows.isEmpty) out.add(name);
-    }
-    return out;
   }
 
   /// Tombstones the docs__ row and enqueues a DELETE outbox row. If a
@@ -983,6 +957,40 @@ class OfflineRepository {
     required String serverName,
     required Map<String, dynamic> data,
   }) async {
+    await applyServerPage(doctype: doctype, rows: [data]);
+  }
+
+  /// Replaces the local copy of a document, also one with unsent edits, by the
+  /// server's [data]. For a user who gives up their edit in a conflict.
+  /// The files queued with that edit go too.
+  Future<void> replaceWithServerDocument({
+    required String doctype,
+    required Map<String, dynamic> data,
+  }) async {
+    final tableName = normalizeDoctypeTableName(doctype);
+    await _database.rawDatabase.transaction((txn) async {
+      final rows = await txn.query(
+        tableName,
+        columns: ['mobile_uuid'],
+        where: 'server_name = ?',
+        whereArgs: [data['name']],
+        limit: 1,
+      );
+      if (rows.isEmpty) return;
+      final uuid = rows.first['mobile_uuid'] as String;
+      await PendingAttachmentDao(txn).deleteForTopParent(uuid);
+      await txn.update(
+        tableName,
+        <String, Object?>{
+          'sync_status': 'synced',
+          'sync_error': null,
+          'error_code': null,
+          'push_base_payload': null,
+        },
+        where: 'mobile_uuid = ?',
+        whereArgs: [uuid],
+      );
+    });
     await applyServerPage(doctype: doctype, rows: [data]);
   }
 

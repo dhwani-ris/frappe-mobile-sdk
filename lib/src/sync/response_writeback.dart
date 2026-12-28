@@ -7,7 +7,6 @@ import '../database/daos/pending_attachment_dao.dart';
 import '../database/schema/system_columns.dart';
 import '../models/doc_type_meta.dart';
 import '../models/outbox_row.dart';
-import '../utils/attachment_paths.dart';
 import 'payload_serializer.dart';
 import 'push_error.dart';
 
@@ -52,6 +51,7 @@ class ResponseWriteback {
     required String parentTable,
     required Map<String, String> childTablesByFieldname,
     required Map<String, dynamic> response,
+    Map<String, Object?>? sent,
     DocTypeMeta? attachmentsDeferredFor,
     String? stuckAttachment,
   }) => db.transaction(
@@ -61,6 +61,7 @@ class ResponseWriteback {
       parentTable: parentTable,
       childTablesByFieldname: childTablesByFieldname,
       response: response,
+      sent: sent,
       attachmentsDeferredFor: attachmentsDeferredFor,
       stuckAttachment: stuckAttachment,
     ),
@@ -69,6 +70,12 @@ class ResponseWriteback {
   /// Apply using a caller-supplied transaction. PushEngine's WriteQueue
   /// path uses this so we don't nest `db.transaction(...)` (sqflite would
   /// deadlock).
+  ///
+  /// [sent] is the document as this push sent it
+  /// ([PayloadSerializer.snapshotForBase]), null when it sent only the name.
+  /// It becomes the base of an edit made in the meantime: what differs from it
+  /// is what the user changed since. The server's reply cannot tell, because
+  /// the server may have filled in values itself.
   ///
   /// [attachmentsDeferredFor] is the document's meta when it was sent without
   /// its attachments, otherwise null. [stuckAttachment] says why one of them
@@ -80,6 +87,7 @@ class ResponseWriteback {
     required String parentTable,
     required Map<String, String> childTablesByFieldname,
     required Map<String, dynamic> response,
+    Map<String, Object?>? sent,
     DocTypeMeta? attachmentsDeferredFor,
     String? stuckAttachment,
   }) async {
@@ -98,7 +106,13 @@ class ResponseWriteback {
           whereArgs: [row.mobileUuid],
         );
       }
-      await txn.delete('outbox', where: 'id = ?', whereArgs: [row.id]);
+      // With everything else queued for it, for example an edit the server
+      // refused while the user deleted the document. It could never be sent.
+      await txn.delete(
+        'outbox',
+        where: 'doctype = ? AND mobile_uuid = ?',
+        whereArgs: [row.doctype, row.mobileUuid],
+      );
       return false;
     }
 
@@ -221,18 +235,15 @@ class ResponseWriteback {
       <String, Object?>{
         'server_name': serverName,
         'modified': serverModified,
-        'sync_status': hasMore ? 'dirty' : 'synced',
+        // Deleted while this was on its way: it stays hidden until the DELETE
+        // has gone too.
+        if (!more.any((r) => r['operation'] == 'DELETE'))
+          'sync_status': hasMore ? 'dirty' : 'synced',
         if (!hasMore) 'sync_error': null,
         if (!hasMore) 'error_code': null,
         if (!hasMore) 'push_base_payload': null,
-        if (more.isNotEmpty)
-          'push_base_payload': await _baseAfterPush(
-            txn,
-            row.mobileUuid,
-            parentTable,
-            childTablesByFieldname.keys,
-            response,
-          ),
+        if (more.isNotEmpty && sent != null)
+          'push_base_payload': jsonEncode(sent),
         if (promoted) 'sync_op': OutboxOperation.update.wireName,
         'sync_attempts': 0,
         ...auditValues,
@@ -305,12 +316,11 @@ class ResponseWriteback {
         whereArgs: [row.mobileUuid],
         limit: 1,
       )).first;
-      final base =
-          PayloadSerializer.serializeForBase(accepted, attachmentsDeferredFor)
-            ..updateAll(
-              (_, v) =>
-                  v is String && v.startsWith(kPendingMarkerPrefix) ? null : v,
-            );
+      final base = await PayloadSerializer.snapshotForBase(
+        txn,
+        accepted,
+        attachmentsDeferredFor,
+      );
       base[kSentAttachmentsKey] = [
         for (final a in await PendingAttachmentDao(
           txn,
@@ -346,43 +356,5 @@ class ResponseWriteback {
     // row outright instead of marking it `done`.
     await txn.delete('outbox', where: 'id = ?', whereArgs: [row.id]);
     return false;
-  }
-
-  /// The merge base for the edit still queued behind this push: the stored one,
-  /// brought up to what the server has just confirmed.
-  ///
-  /// With the old base, a value the user changed and then changed back while
-  /// the push ran would look unchanged, and the server would keep it.
-  static Future<String?> _baseAfterPush(
-    Transaction txn,
-    String mobileUuid,
-    String parentTable,
-    Iterable<String> tableFields,
-    Map<String, dynamic> response,
-  ) async {
-    final rows = await txn.query(
-      parentTable,
-      where: 'mobile_uuid = ?',
-      whereArgs: [mobileUuid],
-      limit: 1,
-    );
-    if (rows.isEmpty) return null;
-    final stored = rows.first['push_base_payload'] as String?;
-    if (stored == null || stored.isEmpty) return stored;
-    final base = Map<String, Object?>.from(jsonDecode(stored) as Map);
-    for (final key in response.keys) {
-      if (tableFields.contains(key)) {
-        final list = response[key];
-        if (list is List && list.isEmpty) {
-          base[key] = const <Object?>[];
-        } else {
-          base.remove(key);
-        }
-      } else if (rows.first.containsKey(key) &&
-          !systemSyncMetadataColumnNames.contains(key)) {
-        base[key] = response[key];
-      }
-    }
-    return jsonEncode(base);
   }
 }

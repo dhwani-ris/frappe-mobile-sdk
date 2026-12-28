@@ -19,6 +19,8 @@ import 'attachment_pipeline.dart';
 import 'child_table_info.dart';
 import 'idempotency_strategy.dart';
 import 'payload_assembler.dart';
+import 'payload_serializer.dart';
+import 'pull_apply.dart';
 import 'push_error.dart';
 import 'response_writeback.dart';
 import 'sync_state_notifier.dart';
@@ -26,6 +28,7 @@ import 'tier_computer.dart';
 import 'three_way_merge.dart';
 import 'uuid_rewriter.dart';
 import '../utils/sdk_log.dart';
+import '../utils/unloaded_values.dart';
 import '../utils/uuid_pattern.dart';
 
 /// Sends a push request. [method] is one of POST / PUT / SUBMIT / CANCEL /
@@ -70,6 +73,21 @@ typedef PayloadTransformerFn =
       Map<String, dynamic> payload,
       DocTypeMeta meta,
     );
+
+/// A document on the device: its name on the server, how often a push of it was
+/// started since the last success, the stored merge base, and its values
+/// ([PayloadSerializer.snapshotForBase]).
+typedef _LocalCopy = ({
+  String? serverName,
+  int attempts,
+  String? base,
+  Map<String, Object?> document,
+});
+
+/// Stands in a merge base for a value the server may or may not have. It equals
+/// no value a user can enter, so the merge and the blank check both keep what is
+/// on the device.
+const String kUnknownServerValue = '\u0000unknown';
 
 /// Top-level orchestrator for the offline-first push path. Spec §5.2.
 ///
@@ -197,6 +215,9 @@ class PushEngine {
   bool _running = false;
   bool _rerunRequested = false;
 
+  /// Whether the next pass also takes the rows that could not reach the server.
+  bool _requeueRequested = false;
+
   /// Drains the outbox once. Call this on user save (debounced), on
   /// connectivity restore, on app resume, or via SyncController.syncNow().
   ///
@@ -208,6 +229,7 @@ class PushEngine {
   /// it requests exactly one more drain after the current one finishes, so
   /// work enqueued mid-drain is still picked up.
   Future<void> runOnce() async {
+    _requeueRequested = true;
     if (_running) {
       _rerunRequested = true;
       return;
@@ -215,11 +237,14 @@ class PushEngine {
     _running = true;
     notifier.value = notifier.value.copyWith(isPushing: true);
     try {
-      // Once per run, not per pass: a row that fails again now waits for the
-      // next trigger.
-      await outboxDao.requeueRetryable();
       do {
         _rerunRequested = false;
+        // Once per trigger, not per pass: a row that fails again now waits for
+        // the next one.
+        if (_requeueRequested) {
+          _requeueRequested = false;
+          await outboxDao.requeueRetryable();
+        }
         await _drainOnce();
       } while (_rerunRequested);
     } finally {
@@ -464,14 +489,15 @@ class PushEngine {
         await _writeBack(row, const {}, attachmentsDeferred: false);
         return;
       }
-      // Read before the attempt, which clears it.
-      final base = row.operation == OutboxOperation.insert
-          ? await _baseOfEditSinceAttempt(row)
+      // Read before the attempt, which changes it.
+      final local = row.operation == OutboxOperation.insert
+          ? await _localCopyOf(row)
           : null;
-      if (row.operation == OutboxOperation.insert &&
-          await _adoptEarlierCreate(row, base)) {
-        return;
-      }
+      // For a create that was tried before, [_beginAttempt] left a base only if
+      // the user has saved the document since. No timestamps are compared,
+      // because the device clock can be moved.
+      final base = local?.base;
+      if (local != null && await _adoptEarlierCreate(row, local)) return;
       final sent = await _dispatchOnce(row);
       if (base != null && isResolvedExisting(sent.response)) {
         // An earlier create arrived after the lookup above. The server has the
@@ -482,6 +508,7 @@ class PushEngine {
       final requeued = await _writeBack(
         row,
         sent.response,
+        sent: sent.document,
         attachmentsDeferred: sent.attachmentsDeferred,
         stuckAttachment: sent.stuckAttachment?.message,
       );
@@ -595,8 +622,11 @@ class PushEngine {
   /// would be lost while the row counts as sent.
   Future<OutboxRow> _asUpdateIfCreated(OutboxRow row) async {
     if (row.operation != OutboxOperation.insert) return row;
-    final doc = await _docColumns(row, const ['server_name']);
+    final doc = await _docColumns(row, const ['server_name', 'sync_attempts']);
     if ((doc['server_name'] as String? ?? '').isEmpty) return row;
+    // Sent before without a reply, and a pull has found the document since. As
+    // an UPDATE it would be a conflict: see [_adoptEarlierCreate].
+    if ((doc['sync_attempts'] as int? ?? 0) > 0) return row;
     await db.update(
       'outbox',
       <String, Object?>{'operation': OutboxOperation.update.wireName},
@@ -633,16 +663,41 @@ class PushEngine {
     return true;
   }
 
-  /// What the last attempt to create [row]'s document sent, if the user has
-  /// saved the document since. Null when they have not.
-  ///
-  /// Each attempt clears it ([_beginAttempt]) and the next save fills it. No
-  /// timestamps are compared, because the device clock can be moved.
-  Future<String?> _baseOfEditSinceAttempt(OutboxRow row) async {
-    final base = (await _docColumns(row, const [
-      'push_base_payload',
-    ]))['push_base_payload'];
-    return base is String && base.isNotEmpty ? base : null;
+  Future<_LocalCopy> _localCopyOf(OutboxRow row) async {
+    final meta = await metaResolver(row.doctype);
+    final parentTable = await metaDao.tableNameFor(row.doctype);
+    return db.transaction((txn) => _readLocalCopy(txn, row, meta, parentTable));
+  }
+
+  /// Reads the document of [row]. In a transaction, because a save between two
+  /// of the reads would look as if it had been sent.
+  static Future<_LocalCopy> _readLocalCopy(
+    Transaction txn,
+    OutboxRow row,
+    DocTypeMeta meta,
+    String parentTable,
+  ) async {
+    final rows = await txn.query(
+      parentTable,
+      where: 'mobile_uuid = ?',
+      whereArgs: [row.mobileUuid],
+      limit: 1,
+    );
+    if (rows.isEmpty) {
+      return (
+        serverName: null,
+        attempts: 0,
+        base: null,
+        document: const <String, Object?>{},
+      );
+    }
+    final base = rows.first['push_base_payload'];
+    return (
+      serverName: rows.first['server_name'] as String?,
+      attempts: rows.first['sync_attempts'] as int? ?? 0,
+      base: base is String && base.isNotEmpty ? base : null,
+      document: await PayloadSerializer.snapshotForBase(txn, rows.first, meta),
+    );
   }
 
   Future<Map<String, Object?>> _docColumns(
@@ -667,26 +722,46 @@ class PushEngine {
   /// unique `mobile_uuid` be refused with a validation error and parked.
   ///
   /// The server holds what was sent then. If the user has edited the document
-  /// since ([base] is not null), the edit goes out as an UPDATE.
-  Future<bool> _adoptEarlierCreate(OutboxRow row, String? base) async {
-    final lookup = serverLookupByUuid;
-    if (lookup == null) return false;
-    final doc = await _docColumns(row, const ['sync_attempts']);
-    if ((doc['sync_attempts'] as int? ?? 0) == 0) return false;
-    final serverName = (await lookup(row.doctype, row.mobileUuid))?['name'];
-    if (serverName is! String || serverName.isEmpty) return false;
+  /// since ([local] has a base), the edit goes out as an UPDATE.
+  Future<bool> _adoptEarlierCreate(OutboxRow row, _LocalCopy local) async {
+    if (local.attempts == 0) return false;
+    // A pull may have found the document already, and stored its name.
+    var serverName = local.serverName;
+    if (serverName == null || serverName.isEmpty) {
+      final found = await serverLookupByUuid?.call(row.doctype, row.mobileUuid);
+      serverName = found?['name'] as String?;
+    }
+    if (serverName == null || serverName.isEmpty) return false;
 
+    final base = local.base;
     if (base != null) {
       await _sendEditOfCreated(row, serverName, base);
       return true;
     }
+    final created = await _fetchCreated(row, serverName);
     final requeued = await _writeBack(
       row,
-      await _fetchCreated(row, serverName),
+      // Someone may have edited it on the server since. Without `modified`, a
+      // push that follows is merged with that edit and cannot overwrite it.
+      {...created, 'modified': null},
+      sent: local.document,
       // Re-queues only when a file is still waiting.
       attachmentsDeferred: true,
     );
-    if (requeued) _rerunRequested = true;
+    if (requeued) {
+      _rerunRequested = true;
+    } else {
+      // The pull may be past this document. Skipped if the user saved again.
+      await PullApply.applyPage(
+        db: db,
+        parentMeta: await metaResolver(row.doctype),
+        parentTable: await metaDao.tableNameFor(row.doctype),
+        childMetasByFieldname: await _childMetasFor(
+          await metaResolver(row.doctype),
+        ),
+        rows: [created],
+      );
+    }
     return true;
   }
 
@@ -757,6 +832,7 @@ class PushEngine {
   /// "already submitted/cancelled" errors; DELETE 404 ≈ already gone) and
   /// don't trigger any of these branches.
   ///
+  /// `document` is the document as it was sent, null when only its name was.
   /// `attachmentsDeferred` is true when the document was sent without its
   /// outstanding attachments ([sendDocumentsBeforeAttachments]).
   /// `stuckAttachment` is set when an attachments-only push sent the files that
@@ -764,6 +840,7 @@ class PushEngine {
   Future<
     ({
       Map<String, dynamic> response,
+      Map<String, Object?>? document,
       bool attachmentsDeferred,
       BlockedByUpstream? stuckAttachment,
     })
@@ -795,11 +872,12 @@ class PushEngine {
         : null;
     if (split != null) {
       await attachments.resolveForTopParent(row.mobileUuid, only: split.first);
-      final serverName = await _beginAttempt(row, parentTable);
+      final local = await _beginAttempt(row, meta, parentTable);
       final payload = await _buildPayload(
         row,
         meta: meta,
         parentTable: parentTable,
+        local: local,
         childMetas: childMetas,
         uploaded: await attachments.resolutionMapFor(row.mobileUuid),
         dropUnresolved: true,
@@ -811,7 +889,14 @@ class PushEngine {
       // attachments later, so fall through and send them first.
       if (int.tryParse('${payload['docstatus'] ?? 0}') == 0) {
         return (
-          response: await _sendPayload(row, payload, serverName, decision),
+          response: await _sendPayload(
+            row,
+            payload,
+            parentTable,
+            local,
+            decision,
+          ),
+          document: local.document,
           attachmentsDeferred: true,
           stuckAttachment: null,
         );
@@ -839,11 +924,12 @@ class PushEngine {
       if (uploaded.keys.every(sent.contains)) rethrow;
       stuck = e;
     }
-    final serverName = await _beginAttempt(row, parentTable);
+    final local = await _beginAttempt(row, meta, parentTable);
     var payload = await _buildPayload(
       row,
       meta: meta,
       parentTable: parentTable,
+      local: local,
       childMetas: childMetas,
       // Built from ALL rows, so a marker left by an interrupted writeback still
       // resolves rather than reaching the wire.
@@ -860,7 +946,9 @@ class PushEngine {
       throw stuck;
     }
     return (
-      response: await _sendPayload(row, payload, serverName, decision),
+      response: await _sendPayload(row, payload, parentTable, local, decision),
+      // The others send only the document's name.
+      document: _sendsDocument(row) ? local.document : null,
       attachmentsDeferred: stuck != null,
       stuckAttachment: stuck,
     );
@@ -982,25 +1070,32 @@ class PushEngine {
     OutboxRow row, {
     required DocTypeMeta meta,
     required String parentTable,
+    required _LocalCopy local,
     required Map<String, ChildInfo> childMetas,
     required Map<int, AttachmentUploadResult> uploaded,
     bool dropUnresolved = false,
     Set<int>? droppable,
   }) async {
-    var payload = await PayloadAssembler.assemble(
-      db: db,
-      row: row,
-      parentMeta: meta,
-      parentTable: parentTable,
-      childMetasByFieldname: childMetas,
-      resolveServerName: resolveServerName,
-    );
-    payload = AttachmentPipeline.inlinePayload(
-      payload,
-      resolved: uploaded,
-      dropUnresolved: dropUnresolved,
-      droppable: droppable,
-    );
+    Map<String, Object?> payload;
+    try {
+      payload = AttachmentPipeline.inlinePayload(
+        await PayloadAssembler.assemble(
+          db: db,
+          row: row,
+          parentMeta: meta,
+          parentTable: parentTable,
+          childMetasByFieldname: childMetas,
+          resolveServerName: resolveServerName,
+        ),
+        resolved: uploaded,
+        dropUnresolved: dropUnresolved,
+        droppable: droppable,
+      );
+    } catch (_) {
+      // For example because the document waits for another one.
+      await _undoAttempt(row, parentTable, local);
+      rethrow;
+    }
 
     final transformer = payloadTransformer;
     if (transformer != null) {
@@ -1014,22 +1109,18 @@ class PushEngine {
     return payload;
   }
 
-  /// Counts the attempt and returns the document's `server_name` (null only
-  /// for an INSERT). Runs before the payload is built.
-  Future<String?> _beginAttempt(OutboxRow row, String parentTable) async {
+  /// Counts the attempt and returns the document as it will be sent. Runs
+  /// before the payload is built, so a save in between counts as an edit made
+  /// after this attempt.
+  Future<_LocalCopy> _beginAttempt(
+    OutboxRow row,
+    DocTypeMeta meta,
+    String parentTable,
+  ) => db.transaction((txn) async {
     // Read the per-doc snapshot — it's the canonical source of truth for
     // server_name and retry counters. The slim outbox no longer carries
     // these; they live on `docs__<doctype>` (retirement Phase 1).
-    final docRows = await db.query(
-      parentTable,
-      columns: ['server_name', 'sync_attempts'],
-      where: 'mobile_uuid = ?',
-      whereArgs: [row.mobileUuid],
-      limit: 1,
-    );
-    final docRow = docRows.isEmpty ? const <String, Object?>{} : docRows.first;
-    final docServerName = docRow['server_name'] as String?;
-    final docRetryCount = (docRow['sync_attempts'] as int?) ?? 0;
+    final local = await _readLocalCopy(txn, row, meta, parentTable);
 
     // Every operation except INSERT addresses the doc by its server name, and
     // the consumer's `send` dereferences it (`dispatchHttpSend` does
@@ -1045,7 +1136,7 @@ class PushEngine {
     // the upstream, sorts at RetryPriority 2, and is what `retryAll` picks up
     // once the INSERT has gone through.
     if (row.operation != OutboxOperation.insert &&
-        (docServerName == null || docServerName.isEmpty)) {
+        (local.serverName ?? '').isEmpty) {
       throw BlockedByUpstream(
         field: 'server_name',
         targetDoctype: row.doctype,
@@ -1054,28 +1145,93 @@ class PushEngine {
       );
     }
 
+    final sent = _asSent(row, local, meta);
     // Bump retry counter + last_attempt_at on each attempt.
-    await db.update(
+    await txn.update(
       parentTable,
       <String, Object?>{
-        'sync_attempts': docRetryCount + 1,
+        'sync_attempts': local.attempts + 1,
         'last_attempt_at': DateTime.now().toUtc().millisecondsSinceEpoch,
-        // From here on the server may have what this create sends. A base from
-        // before it would make a value changed back look unchanged.
-        if (row.operation == OutboxOperation.insert) 'push_base_payload': null,
+        if (_sendsDocument(row))
+          'push_base_payload': _baseDuringAttempt(row, sent),
       },
       where: 'mobile_uuid = ?',
       whereArgs: [row.mobileUuid],
     );
+    return sent;
+  });
 
-    return docServerName;
+  /// [local] with the values as they go to the server. An update leaves out a
+  /// blank the device never had a value for, so the server may have one. It has
+  /// to stay blank in the base too, or the next update would send it.
+  static _LocalCopy _asSent(OutboxRow row, _LocalCopy local, DocTypeMeta meta) {
+    final stored = local.base;
+    if (stored == null || row.operation != OutboxOperation.update) return local;
+    final base = Map<String, Object?>.from(jsonDecode(stored) as Map);
+    final sent = {...local.document};
+    dropBlanksNotInBase(sent, base: base, meta: meta);
+    return (
+      serverName: local.serverName,
+      attempts: local.attempts,
+      base: stored,
+      document: {
+        for (final key in local.document.keys)
+          key: sent.containsKey(key) ? sent[key] : base[key],
+      },
+    );
+  }
+
+  /// Takes back [_beginAttempt] when the server cannot have the document from
+  /// it. Counted, the next push would ask the server for it first, and deleting
+  /// it on the device would wait for the server.
+  Future<void> _undoAttempt(
+    OutboxRow row,
+    String parentTable,
+    _LocalCopy local,
+  ) => db.update(
+    parentTable,
+    <String, Object?>{
+      'sync_attempts': local.attempts,
+      if (_sendsDocument(row) && local.base != null)
+        'push_base_payload': local.base,
+    },
+    where: 'mobile_uuid = ?',
+    whereArgs: [row.mobileUuid],
+  );
+
+  static bool _sendsDocument(OutboxRow row) =>
+      row.operation == OutboxOperation.insert ||
+      row.operation == OutboxOperation.update;
+
+  /// The merge base while the reply to this attempt is open. If none comes, the
+  /// server may have the value of this attempt or the one before it, so a value
+  /// that differs is stored as [kUnknownServerValue]. Otherwise a value the
+  /// user changes back would look unchanged and never be sent.
+  ///
+  /// Null for the first attempt to create: the server has no version of it yet.
+  static String? _baseDuringAttempt(OutboxRow row, _LocalCopy local) {
+    final stored = local.base;
+    if (stored == null) return null;
+    if (row.operation == OutboxOperation.insert && local.attempts == 0) {
+      return null;
+    }
+    final base = Map<String, Object?>.from(jsonDecode(stored) as Map);
+    final sent = local.document;
+    // An empty table that has rows now: see [PayloadSerializer.snapshotForBase].
+    base.removeWhere((k, v) => v is List && v.isEmpty && !sent.containsKey(k));
+    for (final e in sent.entries) {
+      if (e.value is List) continue;
+      if (base[e.key] != e.value) base[e.key] = kUnknownServerValue;
+    }
+    return jsonEncode(base);
   }
 
   /// Sends [payload] for [row], retrying transient failures.
   Future<Map<String, dynamic>> _sendPayload(
     OutboxRow row,
     Map<String, Object?> payload,
-    String? docServerName,
+    String parentTable,
+    _LocalCopy local,
     IdempotencyDecision decision,
   ) async {
     final method = _methodFor(row.operation);
@@ -1099,7 +1255,7 @@ class PushEngine {
           );
           if (existing != null) return asResolvedExisting(existing);
         }
-        return await send(method, payload, docServerName);
+        return await send(method, payload, local.serverName);
       } on DuplicateEntryError catch (e) {
         if (!isInsert) rethrow;
         return await _resolveDuplicate(row, decision, e);
@@ -1107,6 +1263,11 @@ class PushEngine {
         // Someone else deleted it first: nothing left to do.
         if (row.operation == OutboxOperation.delete && e.isMissingDocument) {
           return const <String, dynamic>{};
+        }
+        // Refused at the first try, so the server has nothing of it. After a
+        // lost reply it may: the refusal can be about its own first copy.
+        if (lastTransient == null && e.status >= 400 && e.status < 500) {
+          await _undoAttempt(row, parentTable, local);
         }
         rethrow;
       } on NetworkError catch (e) {
@@ -1167,6 +1328,7 @@ class PushEngine {
   Future<bool> _writeBack(
     OutboxRow row,
     Map<String, dynamic> response, {
+    Map<String, Object?>? sent,
     required bool attachmentsDeferred,
     String? stuckAttachment,
   }) async {
@@ -1191,6 +1353,7 @@ class PushEngine {
           parentTable: parentTable,
           childTablesByFieldname: childTablesByFieldname,
           response: response,
+          sent: sent,
           attachmentsDeferredFor: attachmentsDeferred ? meta : null,
           stuckAttachment: stuckAttachment,
         ),
@@ -1202,6 +1365,7 @@ class PushEngine {
       parentTable: parentTable,
       childTablesByFieldname: childTablesByFieldname,
       response: response,
+      sent: sent,
       attachmentsDeferredFor: attachmentsDeferred ? meta : null,
       stuckAttachment: stuckAttachment,
     );
@@ -1213,21 +1377,19 @@ class PushEngine {
     Map<String, dynamic>? fresh,
   }) async {
     final parentTable = await metaDao.tableNameFor(row.doctype);
-    final currentRows = await db.query(
-      parentTable,
-      where: 'mobile_uuid = ?',
-      whereArgs: [row.mobileUuid],
-      limit: 1,
-    );
-    if (currentRows.isEmpty) {
+    final current = await _docColumns(row, const [
+      'mobile_uuid',
+      'server_name',
+      'push_base_payload',
+    ]);
+    if (current.isEmpty) {
       await outboxDao.markConflict(
         row.id,
         errorMessage: 'TimestampMismatch with no docs__ row to merge into',
       );
       return;
     }
-    final currentRow = currentRows.first;
-    final docServerName = currentRow['server_name'] as String?;
+    final docServerName = current['server_name'] as String?;
     if (docServerName == null) {
       await outboxDao.markConflict(
         row.id,
@@ -1242,7 +1404,7 @@ class PushEngine {
     // to the server value and a legacy row with many null columns would
     // lose the user's actual edits. Safer: surface to the user as a
     // conflict (Spec §5.5 — review item #6 claim 2).
-    final basePayload = currentRow['push_base_payload'] as String?;
+    final basePayload = current['push_base_payload'] as String?;
     if (basePayload == null || basePayload.isEmpty) {
       await outboxDao.markConflict(
         row.id,
@@ -1251,14 +1413,8 @@ class PushEngine {
       );
       return;
     }
-    fresh ??= await serverFetcher(row.doctype, docServerName);
-    final theirs = fresh;
     final base = Map<String, Object?>.from(jsonDecode(basePayload) as Map);
-    final merged = ThreeWayMerge.mergeFields(
-      base: base,
-      ours: Map<String, Object?>.from(currentRow),
-      theirs: Map<String, Object?>.from(theirs),
-    );
+    final theirs = fresh ?? await serverFetcher(row.doctype, docServerName);
 
     // Persist merged values + the server's modified into the local row.
     // The merged map may contain server-only keys (`name`, `creation`,
@@ -1267,14 +1423,6 @@ class PushEngine {
     final tableCols = (await db.rawQuery(
       'PRAGMA table_info($parentTable)',
     )).map((r) => r['name'] as String).toSet();
-    final mergedForUpdate = <String, Object?>{};
-    for (final entry in merged.entries) {
-      if (tableCols.contains(entry.key)) {
-        mergedForUpdate[entry.key] = entry.value;
-      }
-    }
-    mergedForUpdate['modified'] = theirs['modified'];
-    mergedForUpdate['mobile_uuid'] = row.mobileUuid;
 
     // Slim outbox no longer carries `retry_count` or `payload`; the
     // retry counter lives on docs__.sync_attempts (already incremented
@@ -1300,9 +1448,38 @@ class PushEngine {
     // mis-assemble the payload on the next drain.
     final childMetas = await _childMetasFor(await metaResolver(row.doctype));
     Future<void> persist(Transaction txn) async {
+      // Read here: the user may have saved while the server's copy was fetched.
+      final ours = await txn.query(
+        parentTable,
+        where: 'mobile_uuid = ?',
+        whereArgs: [row.mobileUuid],
+        limit: 1,
+      );
+      if (ours.isEmpty) return;
+      final merged = ThreeWayMerge.mergeFields(
+        base: base,
+        ours: Map<String, Object?>.from(ours.first),
+        theirs: Map<String, Object?>.from(theirs),
+      );
       await txn.update(
         parentTable,
-        mergedForUpdate,
+        <String, Object?>{
+          for (final e in merged.entries)
+            if (tableCols.contains(e.key)) e.key: e.value,
+          'modified': theirs['modified'],
+          'mobile_uuid': row.mobileUuid,
+          // A value taken from the server is no edit by the user. If the reply
+          // is lost, the next merge must not send it back over a newer one.
+          'push_base_payload': jsonEncode({
+            for (final e in base.entries)
+              e.key:
+                  theirs.containsKey(e.key) &&
+                      ours.first.containsKey(e.key) &&
+                      ours.first[e.key] == e.value
+                  ? theirs[e.key]
+                  : e.value,
+          }),
+        },
         where: 'mobile_uuid = ?',
         whereArgs: [row.mobileUuid],
       );

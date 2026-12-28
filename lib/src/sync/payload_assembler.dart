@@ -150,12 +150,11 @@ class PayloadAssembler {
     if (row.operation == OutboxOperation.update &&
         base is String &&
         base.isNotEmpty) {
-      final loaded = Map<String, Object?>.from(jsonDecode(base) as Map);
-      for (final fieldname in childMetasByFieldname.keys) {
-        // Absent means the base does not say, so the table must go.
-        if (!loaded.containsKey(fieldname)) loaded[fieldname] = const [null];
-      }
-      dropBlanksNotLoaded(payload, loaded: loaded, meta: parentMeta);
+      dropBlanksNotInBase(
+        payload,
+        base: Map<String, Object?>.from(jsonDecode(base) as Map),
+        meta: parentMeta,
+      );
     }
 
     return UuidRewriter.rewrite(

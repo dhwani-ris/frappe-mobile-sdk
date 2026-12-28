@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frappe_mobile_sdk/src/models/doc_field.dart';
 import 'package:frappe_mobile_sdk/src/models/doc_type_meta.dart';
+import 'package:frappe_mobile_sdk/src/sync/push_error.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'offline_push_fixture.dart';
@@ -55,7 +56,7 @@ void main() {
   }
 
   /// Saves the way a form does: every field, empty where it holds no value.
-  Future<Map<String, Object?>> saveAndPush(Map<String, dynamic> values) async {
+  Future<void> save(Map<String, dynamic> values) async {
     await fx.repo.saveDocument(
       doctype: 'Visit',
       data: {
@@ -69,6 +70,10 @@ void main() {
         ...values,
       },
     );
+  }
+
+  Future<Map<String, Object?>> saveAndPush(Map<String, dynamic> values) async {
+    await save(values);
     await fx.engine.runOnce();
     return fx.calls.last.$2;
   }
@@ -122,6 +127,45 @@ void main() {
     expect(sent['visits'], isNull);
     expect(sent['rows'], isEmpty);
     expect(sent.keys, contains('rows'));
+  });
+
+  group('fields and tables the pulled copy lacked stay unsent', () {
+    void expectUnsent() {
+      final sent = fx.calls.last.$2;
+      for (final key in ['region', 'due', 'active', 'visits', 'rows']) {
+        expect(sent.keys, isNot(contains(key)));
+      }
+    }
+
+    test('when the reply to the first try is lost', () async {
+      await pulled({'title': 'T'});
+      final reply = fx.onSend;
+      fx.onSend = (_, _, _) async => throw NetworkError(message: 'lost');
+      await saveAndPush({'title': 'T2'});
+      fx.onSend = reply;
+      await fx.engine.runOnce();
+
+      expect(fx.calls.last.$2['title'], 'T2');
+      expectUnsent();
+    });
+
+    test('when the user saves again while it is sent', () async {
+      await pulled({'title': 'T'});
+      final reply = fx.onSend;
+      var first = true;
+      fx.onSend = (method, payload, name) async {
+        if (first) {
+          first = false;
+          await save({'title': 'T3'});
+        }
+        return reply(method, payload, name);
+      };
+      await saveAndPush({'title': 'T2'});
+      await fx.engine.runOnce();
+
+      expect([for (final c in fx.calls) c.$2['title']], ['T2', 'T3']);
+      expectUnsent();
+    });
   });
 
   test('a create still sends every field', () async {

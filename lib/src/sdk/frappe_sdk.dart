@@ -532,14 +532,8 @@ class FrappeSDK {
       client: _client!,
       metaResolver: metaFn,
       runPullFn: _runPullForController,
-      applyServerDoc: (doctype, doc) async {
-        final serverName = doc['name'] as String? ?? '';
-        await _repository!.applyServerDocument(
-          doctype: doctype,
-          serverName: serverName,
-          data: doc,
-        );
-      },
+      applyServerDoc: (doctype, doc) =>
+          _repository!.replaceWithServerDocument(doctype: doctype, data: doc),
       runPullForDoctypes: _runPullForDoctypesViaController,
       // mobile_control is a hard SDK dependency (server-side Frappe app
       // providing JWT auth + mobile_uuid injection + dedup-on-INSERT).
