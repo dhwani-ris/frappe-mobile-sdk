@@ -67,6 +67,46 @@ class ResponseWriteback {
     ),
   );
 
+  /// Keeps a document that the user saved again while its DELETE, [row], was on
+  /// the way. The server no longer has it, so that save has to create it.
+  /// Returns false when there is no such save.
+  static Future<bool> _createAgainIfSavedSince(
+    Transaction txn,
+    OutboxRow row,
+    String parentTable,
+  ) async {
+    final savedSince = await txn.update(
+      'outbox',
+      <String, Object?>{'operation': OutboxOperation.insert.wireName},
+      where:
+          'doctype = ? AND mobile_uuid = ? AND id > ? AND operation IN (?, ?)',
+      whereArgs: [
+        row.doctype,
+        row.mobileUuid,
+        row.id,
+        OutboxOperation.insert.wireName,
+        OutboxOperation.update.wireName,
+      ],
+    );
+    if (savedSince == 0) return false;
+    await txn.update(
+      parentTable,
+      <String, Object?>{
+        'server_name': null,
+        'push_base_payload': null,
+        'sync_op': OutboxOperation.insert.wireName,
+      },
+      where: 'mobile_uuid = ?',
+      whereArgs: [row.mobileUuid],
+    );
+    await txn.delete(
+      'outbox',
+      where: 'doctype = ? AND mobile_uuid = ? AND id <= ?',
+      whereArgs: [row.doctype, row.mobileUuid, row.id],
+    );
+    return true;
+  }
+
   /// Apply using a caller-supplied transaction. PushEngine's WriteQueue
   /// path uses this so we don't nest `db.transaction(...)` (sqflite would
   /// deadlock).
@@ -94,6 +134,7 @@ class ResponseWriteback {
     // DELETE: server sends no body. Hard-delete the local mirror and outbox
     // row — the tombstone is no longer needed once the server confirms.
     if (row.operation == OutboxOperation.delete) {
+      if (await _createAgainIfSavedSince(txn, row, parentTable)) return false;
       await txn.delete(
         parentTable,
         where: 'mobile_uuid = ?',

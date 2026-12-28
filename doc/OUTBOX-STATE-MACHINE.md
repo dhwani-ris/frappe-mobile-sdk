@@ -89,9 +89,19 @@ The server may have the record. `docs__<doctype>.sync_attempts` is above 0 then,
 | not found | deleted since | Finishes the row. Nothing is sent. |
 | not found | still there | Sends the create again. |
 | the server refuses the question | deleted since | Keeps the DELETE, with the server's reason. A doctype without a `mobile_uuid` field cannot be asked: finishes the row. |
-| the server refuses the question, or answers with an error such as a 500 | still there | Sends the create again, because the user may be allowed to create but not to read. Only a unique index on `mobile_uuid` then keeps the server from storing the record twice. |
+| the server refuses the question, or answers with an error other than 429, 502, 503 or 504 | still there | Sends the create again, because the user may be allowed to create but not to read. The server then has to refuse a second record with the same `mobile_uuid` itself, best with a unique index on that field. |
 
-A create is not sent when a DELETE of the same record waits behind it. The DELETE then asks the server as above. When the user saves the record again, the waiting DELETE is dropped and the record is sent.
+A create is not sent when a DELETE of the same record waits behind it. The DELETE then asks the server as above.
+
+When the user saves a deleted record again, the save wins:
+
+| The DELETE | What happens |
+|---|---|
+| still waits | The save drops it. |
+| was on its way, and failed | The next pass drops it and sends the save. |
+| was on its way, and arrived | The record is created again, with a new server name. |
+
+`deleteDocument` also removes the record's files that wait for their upload. A field that still holds the `pending:<id>` marker of such a file keeps the save from being sent until the user picks the file again or clears the field.
 
 `push_base_payload` holds what the server was sent, so the merge can tell the user's changes from the server's. A value that two attempts sent differently is marked as unknown there, and the device's value wins. An attempt that was refused at the first try does not count.
 

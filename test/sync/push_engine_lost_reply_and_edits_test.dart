@@ -794,6 +794,94 @@ void main() {
     expect(await outbox(), isEmpty);
   });
 
+  for (final known in [true, false]) {
+    test(
+      'a record saved again while its delete is on the way, which then '
+      'fails, is kept, ${known ? '' : 'not '}known by its server name',
+      () async {
+        server.replyLost = known ? 0 : 9;
+        final uuid = await save({'title': 'A'});
+        await engine().runOnce();
+        server.replyLost = 0;
+        await repo.deleteDocument(doctype: 'Visit', mobileUuid: uuid);
+
+        Future<void> saveAgain() async {
+          server
+            ..onSend = null
+            ..realLookup = null
+            ..offline = true;
+          await save({'mobile_uuid': uuid, 'title': 'B'});
+        }
+
+        server
+          ..onSend = saveAgain
+          ..realLookup = known
+              ? null
+              : (_, _) async {
+                  await saveAgain();
+                  throw NetworkError(message: 'offline');
+                };
+        await engine().runOnce();
+        server
+          ..offline = false
+          ..methods.clear();
+        await engine().runOnce();
+        await engine().runOnce();
+        expect(server.methods, isNot(contains('DELETE')));
+        expect(server.docs['V-1']!['title'], 'B');
+        expect((await local(uuid))['title'], 'B');
+        expect(await outbox(), isEmpty);
+      },
+    );
+  }
+
+  test(
+    'a record saved again while its delete arrives is created again',
+    () async {
+      final sentRows = <Object?>[];
+      server.onInsert = (doc) {
+        sentRows.add((doc['items'] as List).single);
+        doc['items'] = [
+          {'name': 'row-1', 'idx': 1, 'label': 'one'},
+        ];
+      };
+      final uuid = await save({
+        'title': 'A',
+        'items': [
+          {'label': 'one'},
+        ],
+      });
+      await engine().runOnce();
+      final row = (await db.query('docs__visit_item')).single;
+      expect(row['server_name'], isNotNull);
+      await repo.deleteDocument(doctype: 'Visit', mobileUuid: uuid);
+
+      server.onSend = () async {
+        server.onSend = null;
+        await save({
+          'mobile_uuid': uuid,
+          'title': 'B',
+          'items': [
+            {'label': 'one', 'name': row['server_name']},
+          ],
+        });
+      };
+      await engine().runOnce();
+      server.methods.clear();
+      await engine().runOnce();
+      await engine().runOnce();
+      expect(server.methods.where((m) => m == 'POST'), hasLength(1));
+      expect(server.methods, isNot(contains('DELETE')));
+      final stored = server.docs.values.single;
+      expect((stored['title'], stored['mobile_uuid']), ('B', uuid));
+      expect((await local(uuid))['title'], 'B');
+      expect((await local(uuid))['server_name'], stored['name']);
+      // The row went with the deleted document.
+      expect((sentRows.last as Map)['name'], isNull);
+      expect(await outbox(), isEmpty);
+    },
+  );
+
   test('a record deleted while its create fails is not created later, also '
       'when the server cannot be asked at first', () async {
     final uuid = await save({'title': 'A'});

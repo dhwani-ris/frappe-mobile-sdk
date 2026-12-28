@@ -300,6 +300,21 @@ class PushEngine {
          )
       ''');
 
+    // A document saved again while its DELETE was on the way, which then did
+    // not arrive: the user wants it back. A save that comes later drops the
+    // DELETE itself ([OutboxDao.recordSave]).
+    await db.execute('''
+        DELETE FROM outbox
+         WHERE operation = '${OutboxOperation.delete.wireName}'
+           AND EXISTS (
+             SELECT 1 FROM outbox newer
+              WHERE newer.doctype     = outbox.doctype
+                AND newer.mobile_uuid = outbox.mobile_uuid
+                AND newer.id          > outbox.id
+                AND newer.operation   IN ('${OutboxOperation.insert.wireName}', '${OutboxOperation.update.wireName}')
+           )
+      ''');
+
     var pending = await outboxDao.findByState(OutboxState.pending);
     if (pending.isEmpty) return;
 
