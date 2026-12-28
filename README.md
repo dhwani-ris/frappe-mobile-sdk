@@ -139,6 +139,27 @@ upgrading.
 To stay on the floor of both ranges instead, pin them in your own `pubspec.yaml`
 — a widened range in this package never forces a major on you.
 
+### Upgrading from 2.0.0-beta.4 or older
+
+If your app builds its own child table row form, the function needs one more
+parameter. Pass it on, so that a row the user may only read cannot be edited:
+
+```dart
+Widget rowForm(
+  DocTypeMeta childMeta,
+  Map<String, dynamic>? initialData,
+  void Function(Map<String, dynamic>) onSubmit, {
+  void Function(void Function() submit)? registerSubmit,
+  bool readOnly = false, // new
+}) => FrappeFormBuilder(
+  meta: childMeta,
+  initialData: initialData,
+  onSubmit: onSubmit,
+  registerSubmit: registerSubmit,
+  readOnly: readOnly, // new
+);
+```
+
 ### From Git
 
 ```yaml
