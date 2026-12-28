@@ -10,6 +10,7 @@ import 'package:frappe_mobile_sdk/src/concurrency/concurrency_pool.dart';
 import 'package:frappe_mobile_sdk/src/concurrency/write_queue.dart';
 import 'package:frappe_mobile_sdk/src/database/schema/system_tables.dart';
 import 'package:frappe_mobile_sdk/src/database/schema/parent_schema.dart';
+import 'package:frappe_mobile_sdk/src/database/schema/child_schema.dart';
 import 'package:frappe_mobile_sdk/src/database/daos/outbox_dao.dart';
 import 'package:frappe_mobile_sdk/src/database/daos/doctype_meta_dao.dart';
 import 'package:frappe_mobile_sdk/src/models/doc_type_meta.dart';
@@ -1234,6 +1235,100 @@ void main() {
     });
   });
 
+  group('the last sync time (#149)', () {
+    final earlier = DateTime.utc(2026);
+
+    Future<SyncState> pullAnswering(
+      Future<List<Map<String, dynamic>>> Function() answer, {
+      Object? metaError,
+    }) async {
+      final notifier = SyncStateNotifier()
+        ..value = SyncState.initial.copyWith(lastSyncAt: earlier);
+      await PullEngine(
+        db: db,
+        metaDao: metaDao,
+        outboxDao: OutboxDao(db),
+        pool: ConcurrencyPool(maxConcurrent: 2),
+        fetcher: PullPageFetcher(listHttp: rowsFake((_, _) => answer())),
+        pageSize: 500,
+        notifier: notifier,
+        metaResolver: (dt) async => metaError != null
+            ? throw metaError
+            : DocTypeMeta(name: dt, fields: [f('customer_name', 'Data')]),
+      ).run(
+        const ClosureResult(
+          doctypes: ['Customer'],
+          graph: {},
+          childDoctypes: {},
+          warnings: [],
+        ),
+      );
+      return notifier.value;
+    }
+
+    test('stays as it was when the server cannot be reached', () async {
+      final state = await pullAnswering(
+        () async => throw NetworkException('no route to host'),
+      );
+      expect(state.lastSyncAt, earlier);
+      expect(state.isPulling, isFalse);
+    });
+
+    test('stays as it was when a form definition cannot be read', () async {
+      final state = await pullAnswering(
+        () async => const [],
+        metaError: NetworkException('no route to host'),
+      );
+      expect(state.lastSyncAt, earlier);
+    });
+
+    for (final (what, error) in <(String, Object)>[
+      ('a gateway', ApiException('Bad Gateway', 502)),
+      ('a busy server', ApiException('Too many requests', 429)),
+      ('an expired session', AuthException('Session expired', 401)),
+    ]) {
+      test(
+        'stays as it was when $what answers for a form definition',
+        () async {
+          final state = await pullAnswering(
+            () async => const [],
+            metaError: error,
+          );
+          expect(state.lastSyncAt, earlier);
+        },
+      );
+    }
+
+    test('stays as it was when the data of a form cannot be read', () async {
+      final state = await pullAnswering(
+        () async => throw ValidationException('Field not permitted in query'),
+      );
+      expect(state.lastSyncAt, earlier);
+    });
+
+    test('moves when the server has no such form: that does not change by '
+        'syncing again', () async {
+      final state = await pullAnswering(
+        () async => const [],
+        metaError: ApiException('Not found', 404),
+      );
+      expect(state.lastSyncAt!.isAfter(earlier), isTrue);
+    });
+
+    test('moves when the pull worked', () async {
+      final state = await pullAnswering(() async => const []);
+      expect(state.lastSyncAt!.isAfter(earlier), isTrue);
+    });
+
+    test('moves when a doctype is refused for good: it would never move '
+        'again otherwise', () async {
+      final state = await pullAnswering(
+        () async => throw ApiException('Not permitted', 403),
+      );
+      expect(state.lastSyncAt!.isAfter(earlier), isTrue);
+    });
+  });
+
   group('demotion out of the mobile-form set is narrow', () {
     const closure = ClosureResult(
       doctypes: ['Customer'],
@@ -1563,4 +1658,88 @@ void main() {
       );
     },
   );
+
+  test('reconciles a child table before applying its rows', () async {
+    final parent = DocTypeMeta(
+      name: 'Customer',
+      fields: [
+        f('customer_name', 'Data'),
+        f('contacts', 'Table', options: 'Customer Contact'),
+      ],
+    );
+    final child = DocTypeMeta(
+      name: 'Customer Contact',
+      isTable: true,
+      fields: [f('phone', 'Data'), f('added_later', 'Data')],
+    );
+    // Created before `added_later` existed.
+    for (final s in buildChildSchemaDDL(
+      DocTypeMeta(
+        name: 'Customer Contact',
+        isTable: true,
+        fields: [f('phone', 'Data')],
+      ),
+      tableName: 'docs__customer_contact',
+    )) {
+      await db.execute(s);
+    }
+    var calls = 0;
+    final engine = PullEngine(
+      db: db,
+      metaDao: metaDao,
+      outboxDao: OutboxDao(db),
+      fetcher: PullPageFetcher(
+        listHttp: rowsFake(
+          (_, _) async => calls++ > 0
+              ? const []
+              : [
+                  {
+                    'name': 'C-1',
+                    'modified': '2026-01-01 00:00:00',
+                    'contacts': [
+                      {'name': 'r1', 'phone': '1', 'added_later': 'x'},
+                    ],
+                  },
+                ],
+        ),
+      ),
+      metaResolver: (d) async => d == 'Customer' ? parent : child,
+      notifier: SyncStateNotifier(),
+      pageSize: 500,
+      pool: ConcurrencyPool(maxConcurrent: 1),
+      schemaReconciler: (doctype, table, meta) async {
+        if (!meta.isTable) return;
+        expect(
+          (doctype, table),
+          ('Customer Contact', 'docs__customer_contact'),
+        );
+        await db.execute('ALTER TABLE $table ADD COLUMN added_later TEXT');
+      },
+    );
+
+    await engine.run(
+      const ClosureResult(
+        doctypes: ['Customer', 'Customer Contact'],
+        graph: {
+          'Customer': DepGraph(
+            doctype: 'Customer',
+            tier: 0,
+            outgoing: [
+              DepEdge(
+                targetDoctype: 'Customer Contact',
+                field: 'contacts',
+                kind: DepEdgeKind.child,
+              ),
+            ],
+            incoming: [],
+          ),
+        },
+        childDoctypes: {'Customer Contact'},
+        warnings: [],
+      ),
+    );
+
+    final rows = await db.query('docs__customer_contact');
+    expect(rows.single['added_later'], 'x');
+  });
 }

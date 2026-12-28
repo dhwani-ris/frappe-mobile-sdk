@@ -138,7 +138,8 @@ await ctrl.cancelInitialSync();
 // Retry a single failed row
 await ctrl.retry(outboxId);
 
-// Retry all failed / blocked / conflict rows (sorted by priority)
+// Retry all failed / blocked / conflict rows (sorted by priority).
+// Rows that failed on the connection are retried by every push anyway.
 await ctrl.retryAll();
 await ctrl.retryAll(filterDoctypes: ['Customer']);
 
@@ -239,11 +240,24 @@ DocumentListFilterChip(
 ### Dialogs
 
 ```dart
-// Before logout: warns about unsynced data
-final action = await showLogoutGuardDialog(context, pendingCount: 3);
+// Before logout: checks for unsynced documents and attachments, offers to sync,
+// and asks the user to type LOGOUT before discarding any. `sdk.logout()` itself
+// wipes the device without asking, so always call this first.
+if (await confirmLogout(context, sdk)) {
+  await sdk.logout();
+}
 
-// Force logout (skips guard)
-final confirmed = await showForceLogoutConfirm(context);
+// Building your own screen? This is what a logout would destroy. It throws when
+// the local database cannot be read; do not treat that as "nothing to lose".
+final work = await sdk.unsyncedWork();
+print('${work.documentCount} documents, ${work.attachments} attachments');
+
+// The two dialogs `confirmLogout` is made of
+final action = await showLogoutGuardDialog(context, unsyncedCount: 3);
+final confirmed = await showForceLogoutConfirm(
+  context,
+  perDoctypeCounts: {'Task': 3},
+);
 
 // Delete with linked-document cascade confirmation
 final action = await showDeleteCascadePrompt(context, plan: deleteCascadePlan);
@@ -267,6 +281,16 @@ final result = await ClosureBuilder.build(
 // result.childDoctypes — child-only doctypes (ride along with parents)
 ```
 
+### Leaving linked doctypes out
+
+The closure follows every Link, and the Links of what it finds. One Link to `User` is enough to bring in `Role Profile`, `User Type`, `DocType` and dozens of other framework doctypes. The device then asks for each of them at every sync, and most users are refused.
+
+```dart
+FrappeSDK(baseUrl: url, skipLinkedDoctypes: const {'User'});
+```
+
+The value in the Link field is still stored and sent. Only the linked records are missing on the device, so a picker for that field is empty offline. Entry points and child tables cannot be left out.
+
 ---
 
 ## Attachments
@@ -275,7 +299,7 @@ Attachments queued for offline upload live in `pending_attachments`. Each row ho
 
 - `parent_uuid` / `parent_doctype` — the row that **owns** the Attach field (parent doc OR a child row).
 - `top_parent_uuid` / `top_parent_doctype` — the outbox row that will carry this attachment to the server. Set to the **parent doc's** `mobile_uuid` even when the file lives on a child row.
-- `local_path`, `file_name`, `mime_type`, `is_private`, `state` (`pending|uploading|done|failed`), retry/error metadata.
+- `local_path`, `file_name`, `mime_type`, `is_private`, `state` (`pending|uploading|done|failed|rejected`; `rejected` means that the server refused the file, so it is not sent again), retry/error metadata.
 
 ### Push flow
 
@@ -284,6 +308,36 @@ Attachments queued for offline upload live in `pending_attachments`. Each row ho
 3. Each upload is `POST /api/method/upload_file` with **only** `file`, `file_name`, `is_private`. The File row is created **fully unattached** (all `attached_to_*` columns NULL). Frappe v16 requires File rows to be either fully attached (with both `attached_to_doctype` and `attached_to_name`) or fully unattached — a partial state is rejected by the File controller — so the SDK cannot ship `dt` alone before the parent doc has its server name.
 4. The returned `file_url` is inlined into the parent payload via `pending:<id>` markers.
 5. The parent INSERT/UPDATE commits. Server-side relink handlers wire each File row to its real `(doctype, name, attached_to_field)`.
+
+### Sending documents first
+
+By default a document waits until every one of its attachments has uploaded, so one large or stuck file holds back the whole record. To send records first:
+
+```dart
+final sdk = FrappeSDK(
+  baseUrl: 'https://your-site.example',
+  sendDocumentsBeforeAttachments: true,
+);
+```
+
+1. Every queued document is sent without the attachments that are still on the device.
+2. In the transaction that stores the server's reply, the outbox row becomes an `UPDATE` that carries only the attachments. If the app closes at any point, the next sync continues from there.
+3. Once no documents are left to send, the attachments upload and that `UPDATE` puts them on their documents.
+
+The document keeps `sync_status = 'dirty'` until step 3 succeeds. If a file cannot upload, its outbox row is `blocked` and names the file, and the user can still edit and sync the document. The document's other files are put on it without waiting for that one.
+
+Attachments still go first when sending them later could not work:
+
+- the attachment is in a mandatory field, on the document or on a child row. A field with a `mandatory_depends_on` rule counts as mandatory, whether or not the rule applies to this document, because the server does not check that rule. The document's other attachments still follow it;
+- the document has a submit or cancel queued, or your `payloadTransformer` sets `docstatus` to 1.
+
+Before you turn it on, check that your server accepts it:
+
+- Server code that runs on save (`validate`, `on_update`, webhooks, notifications) runs once for the document and again for its attachments.
+- People using the server see the document without its files until they arrive.
+- A server rule that needs the file, such as "a completed visit needs a photo" in `validate`, refuses the document, because the file has not arrived yet. Enforce it on the form, or at approval, instead.
+- If someone edits the document on the server while a file waits, their edits are kept, with one exception. A child table that holds a waiting attachment is sent in full, so it replaces their changes to that table. With a `payloadTransformer`, the whole document is sent again, so this applies to every child table.
+- When the user replaces the file of a child row that is already on the server, that row is empty on the server until the new file arrives. If the server refuses the new file, the row stays empty there until the user picks another one.
 
 ### Server-side relink
 
@@ -300,7 +354,8 @@ Relink is durable: the match key is `file_url`, with no time window between uplo
 
 | State | What happened | What to do |
 |---|---|---|
-| `pending_attachments.state='failed'` | Upload exhausted retries (default 2s/5s/10s × 3) | Outbox row is `blocked` — user reattaches; SDK clears the failed row and re-queues. |
+| `pending_attachments.state='failed'` | Upload exhausted retries (default 2s/5s/10s × 3) | Outbox row is `blocked`. The next push tries the upload again. |
+| `pending_attachments.state='rejected'` | The server refused the file (too large, no permission) | Outbox row stays `blocked`. The user attaches another file; the SDK clears the refused one and re-queues. |
 | File uploaded but parent push permanently fails | Outbox row stuck in `failed` / `blocked` | File row stays orphan with all `attached_to_*` NULL. Frappe's existing `cleanup_unattached_files` cron reaps it on its retention schedule. |
 | `mobile_control` not installed | Child-row Attach fields don't get linked | Files for parent Attach fields still link via Frappe stock; child-row files stay orphan. Install `frappe-mobile-control` (see [SETUP](SETUP.md)) to enable the child-row relink hook. |
 

@@ -2,6 +2,7 @@
 // lookup, delete helpers, cursor clearing, child/parent delete-by-parent,
 // security_state first write, and AppDatabase's database-file naming.
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frappe_mobile_sdk/src/database/app_database.dart';
@@ -261,6 +262,15 @@ void main() {
 
   group('AppDatabase file naming', () {
     final opened = <String>[];
+    late Directory folder;
+
+    // Another test file opens a database with the default name at the same time.
+    setUpAll(() async {
+      folder = await Directory.systemTemp.createTemp('database_names');
+      await databaseFactoryFfi.setDatabasesPath(folder.path);
+    });
+
+    tearDownAll(() => folder.delete(recursive: true));
 
     tearDown(() async {
       AppDatabaseTestSeam.resetSingleton();

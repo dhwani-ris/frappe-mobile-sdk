@@ -49,7 +49,15 @@ class MetaService {
   /// fields). Optional — when null, only this service's LRU is cleared.
   void Function(String doctype)? onMetaRefreshed;
 
-  MetaService(this._client, this._database);
+  /// Links to these doctypes are not followed by [closure].
+  /// See `FrappeSDK.skipLinkedDoctypes`.
+  final Set<String> skipLinkedDoctypes;
+
+  MetaService(
+    this._client,
+    this._database, {
+    this.skipLinkedDoctypes = const {},
+  });
 
   void _putInCache(String doctype, DocTypeMeta meta) {
     if (_metaCache.containsKey(doctype)) {
@@ -89,6 +97,9 @@ class MetaService {
     } else {
       await _database.doctypeMetaDao.insertDoctypeMeta(entity);
     }
+    // The LRU would otherwise keep serving the previous copy until the app
+    // restarts. [getMeta] puts the fresh one back right after this returns.
+    clearDocTypeCache(doctype);
     // Server (re)wrote this doctype's meta — notify downstream caches
     // (e.g. OfflineRepository's per-doctype meta cache) so they don't
     // keep serving a stale snapshot for the rest of the session.
@@ -96,25 +107,80 @@ class MetaService {
   }
 
   /// Fetches from server and saves to DB only (no in-memory cache). Use for prefetch.
+  ///
+  /// The doctypes of its Table fields are saved with it: `getdoctype` sends
+  /// them in the same response.
   Future<void> fetchAndStoreInDb(String doctype) async {
-    final metaData = await _fetchMetaFromServer(doctype);
-    await _upsertMetaJson(doctype, metaData);
-    // Invalidate the in-memory LRU so the next getMeta() reload reads the
-    // freshly-persisted row instead of serving the previous cached copy.
-    // Without this, schema changes synced via prefetchToDb /
-    // checkAndSyncDoctypes / resyncMobileConfiguration stay invisible to
-    // the form layer until the entry is naturally evicted (15 reads later)
-    // or the app restarts.
-    clearDocTypeCache(doctype);
+    await _storeBundle(doctype, await _fetchMetaBundle(doctype));
   }
 
-  Future<Map<String, dynamic>> _fetchMetaFromServer(String doctype) async {
+  /// Persists a fetched doctype and the child doctypes that came with it.
+  ///
+  /// Nothing else refreshes a child doctype's meta: it has no entry of its own
+  /// in the mobile configuration, so without this it stays as it was first
+  /// downloaded, and a changed label, option or new field never reaches the
+  /// device.
+  Future<void> _storeBundle(String doctype, _MetaBundle bundle) async {
+    await _upsertMetaJson(doctype, bundle.meta);
+    final childDoctypes = _childDoctypesOf(bundle.meta);
+    if (childDoctypes.isEmpty) return;
+    for (final child in bundle.others) {
+      final name = child['name']?.toString();
+      final fields = child['fields'];
+      if (name == null || name == doctype || !childDoctypes.contains(name)) {
+        continue;
+      }
+      if (fields is! List || fields.isEmpty) continue;
+      await _upsertMetaJson(name, child);
+    }
+    // Also marks a child the server did not send, so [_formsWithStaleChildren]
+    // does not ask for its form again on every sync.
+    for (final name in childDoctypes) {
+      await _database.doctypeMetaDao.markChildTable(name, true);
+    }
+  }
+
+  static Set<String> _childDoctypesOf(Map<String, dynamic> metaData) => {
+    for (final f in (metaData['fields'] as List? ?? const []))
+      if (f is Map &&
+          (f['fieldtype'] == 'Table' ||
+              f['fieldtype'] == 'Table MultiSelect') &&
+          '${f['options'] ?? ''}'.isNotEmpty)
+        '${f['options']}',
+  };
+
+  /// Forms among [metas] with a child doctype whose stored meta was fetched on
+  /// its own, by an SDK version that never refreshed it afterwards. Each is
+  /// fetched once more; [_storeBundle] then marks the child.
+  Future<Set<String>> _formsWithStaleChildren(
+    Iterable<DoctypeMetaEntity> metas,
+  ) async {
+    final stale = await _database.doctypeMetaDao.findUnmarkedChildTables();
+    if (stale.isEmpty) return const {};
+    final out = <String>{};
+    for (final m in metas) {
+      if (m.metaJson.isEmpty || m.metaJson == '{}') continue;
+      try {
+        final json = jsonDecode(m.metaJson) as Map<String, dynamic>;
+        if (_childDoctypesOf(json).any(stale.contains)) out.add(m.doctype);
+      } catch (e, st) {
+        sdkLog(
+          'MetaService._formsWithStaleChildren(${m.doctype}) skipped — $e\n$st',
+        );
+      }
+    }
+    return out;
+  }
+
+  Future<_MetaBundle> _fetchMetaBundle(String doctype) async {
     final metaJson = await _client.doctype.getDocTypeMeta(doctype);
     Map<String, dynamic> metaData;
+    var others = const <Map<String, dynamic>>[];
     if (metaJson.containsKey('docs') && metaJson['docs'] is List) {
       final docs = metaJson['docs'] as List;
       if (docs.isNotEmpty && docs[0] is Map<String, dynamic>) {
         metaData = docs[0] as Map<String, dynamic>;
+        others = docs.skip(1).whereType<Map<String, dynamic>>().toList();
       } else {
         metaData = metaJson;
       }
@@ -139,7 +205,7 @@ class MetaService {
         'Invalid metadata format: missing fields array. Response keys: ${metaData.keys.toList()}',
       );
     }
-    return metaData;
+    return (meta: metaData, others: others);
   }
 
   /// Get metadata for a DocType. Loads only when required; uses bounded cache.
@@ -184,9 +250,9 @@ class MetaService {
       }
     }
 
-    final Map<String, dynamic> metaData;
+    final _MetaBundle bundle;
     try {
-      metaData = await _fetchMetaFromServer(doctype);
+      bundle = await _fetchMetaBundle(doctype);
     } catch (e) {
       // Offline, or the server refused. Fall back to whatever is cached — an
       // empty form is still better than an exception the caller cannot handle,
@@ -204,8 +270,8 @@ class MetaService {
       }
       rethrow;
     }
-    final meta = DocTypeMeta.fromJson(metaData);
-    await _upsertMetaJson(doctype, metaData);
+    final meta = DocTypeMeta.fromJson(bundle.meta);
+    await _storeBundle(doctype, bundle);
     _putInCache(doctype, meta);
     return meta;
   }
@@ -383,6 +449,10 @@ class MetaService {
   ) async {
     // First, mark all existing mobile forms as false (loop 1)
     final allMetas = await _database.doctypeMetaDao.findAll();
+    final configured = {for (final m in mobileFormNames) m.mobileDoctype};
+    final staleChildren = await _formsWithStaleChildren(
+      allMetas.where((m) => configured.contains(m.doctype)),
+    );
     for (final meta in allMetas) {
       if (meta.isMobileForm) {
         final updatedMeta = DoctypeMetaEntity(
@@ -458,6 +528,7 @@ class MetaService {
 
         // Add to sync list if timestamp is newer or metadata is missing
         if (needsSync ||
+            staleChildren.contains(doctype) ||
             existing.metaJson.isEmpty ||
             existing.metaJson == '{}') {
           doctypesToSync.add(doctype);
@@ -738,6 +809,7 @@ class MetaService {
     return ClosureBuilder.build(
       entryPoints: entryPoints,
       metaFetcher: metaFetcher ?? (dt) => getMeta(dt),
+      skipLinkedDoctypes: skipLinkedDoctypes,
     );
   }
 
@@ -799,7 +871,6 @@ class MetaService {
     void Function(double progress, String step)? onProgress,
   }) async {
     final dao = _database.doctypeMetaDao;
-    final fetchMeta = metaFetcher ?? (dt) => getMeta(dt, forceRefresh: true);
     final serverMarks = await refreshWatermarks(
       doctypes,
       probe: probe,
@@ -838,7 +909,18 @@ class MetaService {
           continue;
         }
 
-        final fresh = await fetchMeta(dt);
+        // The default must not go through [getMeta]: that persists the fresh
+        // meta, so the "old" one read below would already be the new one, the
+        // diff would be empty and the column would never be added.
+        final _MetaBundle bundle;
+        final DocTypeMeta fresh;
+        if (metaFetcher != null) {
+          fresh = await metaFetcher(dt);
+          bundle = (meta: fresh.toJson(), others: const []);
+        } else {
+          bundle = await _fetchMetaBundle(dt);
+          fresh = DocTypeMeta.fromJson(bundle.meta);
+        }
         final oldJson = await dao.getMetaJson(dt);
         final old = (oldJson == null || oldJson.isEmpty || oldJson == '{}')
             ? DocTypeMeta(name: dt, fields: const [])
@@ -858,7 +940,11 @@ class MetaService {
         // Route through _upsertMetaJson (not the DAO) so onMetaRefreshed fires
         // and downstream caches (OfflineRepository) are invalidated — a wired
         // ensureUpToDate must not write fresh schema without evicting them.
-        await _upsertMetaJson(dt, fresh.toJson());
+        if (metaFetcher != null) {
+          await _upsertMetaJson(dt, bundle.meta);
+        } else {
+          await _storeBundle(dt, bundle);
+        }
         await dao.setMetaWatermark(dt, newMark);
         final dg = DependencyGraphBuilder.buildOutgoing(fresh);
         await dao.setDepGraphJson(dt, jsonEncode(dg.toJson()));
@@ -895,6 +981,13 @@ class MetaService {
     }
   }
 }
+
+/// What `getdoctype` answers: the doctype asked for, and the other doctypes the
+/// server sent with it (those of its Table fields).
+typedef _MetaBundle = ({
+  Map<String, dynamic> meta,
+  List<Map<String, dynamic>> others,
+});
 
 /// Outcome of a [MetaService.ensureUpToDate] call. Each doctype lands in
 /// exactly one of the three buckets — `updated` (watermark advanced and

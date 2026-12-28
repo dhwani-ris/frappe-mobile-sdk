@@ -33,17 +33,19 @@ const int kMaxRememberedAttempts = 512;
 ///   nothing about whether this document was written. The behaviour is correct
 ///   either way, because what follows is a lookup by `mobile_uuid`: it finds
 ///   the twin and resolves, or finds nothing and rethrows after one fast-fail
-///   round trip. Only the claim needed narrowing. Frappe
-///   raises `DuplicateEntryError` / `UniqueValidationError` with
-///   `http_status_code = 409`, which on a doctype where `mobile_uuid` carries
-///   its unique index is MariaDB rejecting the twin: an EARLIER attempt created
-///   the document. Reachable whenever the pre-flight did not run or lost — the
+///   round trip. Only the claim needed narrowing. Frappe raises
+///   `DuplicateEntryError` with 409 when the NAME is taken, which is the twin on
+///   a doctype named by `mobile_uuid`: an EARLIER attempt created the document.
+///   Reachable whenever the pre-flight did not run or lost — the
 ///   first attempt after an app restart (the attempted set is in-memory), an
 ///   eviction past [kMaxRememberedAttempts], or a race the single-flight cannot
 ///   see. Classifying it as "nothing was created" showed the operator a failure
 ///   for a record that saved, which they answer the only way they can: by
 ///   retrying. That is the exact failure this guard exists to end, arriving
 ///   through the one response that states the answer outright.
+/// * **417 `UniqueValidationError` is ambiguous for the same reason.** It is what
+///   Frappe raises when any other unique column clashes, `mobile_uuid` among
+///   them, so on a doctype named another way this is the twin's answer.
 /// * **Every other 4xx is NOT ambiguous.** 400 / 403 / 417 are the server
 ///   positively refusing the write; nothing was created, and a corrected
 ///   resubmit should proceed rather than pay for a lookup that finds nothing.
@@ -61,6 +63,10 @@ bool isAmbiguousCreateFailure(Object error) {
     if (code == null) return true;
     // 409: the server is telling us the document already exists.
     if (code == 409) return true;
+    if (error is ValidationException &&
+        error.errors?['exc_type'] == 'UniqueValidationError') {
+      return true;
+    }
     return code >= 500;
   }
   // An error type this layer does not model at all. It cannot be shown to be a
@@ -121,6 +127,23 @@ typedef OnResolvedExisting =
       Map<String, dynamic> existing,
       Map<String, dynamic> payload,
     );
+
+final Expando<bool> _resolvedExisting = Expando('resolved existing');
+
+/// Marks [response], the answer to a create, as a document the server already
+/// had. The push engine then sends an edit made since the first attempt.
+///
+/// The mark is on the object and not in the map, so apps do not see it. It is
+/// not an argument of `DocumentService.createDocument` either: apps override
+/// that method, and a new parameter would stop them from compiling.
+Map<String, dynamic> asResolvedExisting(Map<String, dynamic> response) {
+  _resolvedExisting[response] = true;
+  return response;
+}
+
+/// Whether [response] was marked by [asResolvedExisting].
+bool isResolvedExisting(Map<String, dynamic> response) =>
+    _resolvedExisting[response] ?? false;
 
 /// Makes an ONLINE create idempotent on `mobile_uuid`.
 ///
@@ -196,6 +219,8 @@ class CreateIdempotencyGuard {
   /// [create] — same request, same errors, no extra round trips. Adopting the
   /// guard is therefore opt-in per payload: a caller that does not mint a uuid
   /// sees no behaviour change at all.
+  ///
+  /// An existing document comes back marked ([isResolvedExisting]).
   Future<Map<String, dynamic>> run({
     required String doctype,
     required Map<String, dynamic> data,
@@ -236,7 +261,7 @@ class CreateIdempotencyGuard {
       final existing = await _findQuietly(doctype, uuid);
       if (existing != null) {
         _onResolved?.call(doctype, uuid, existing, payload);
-        return existing;
+        return asResolvedExisting(existing);
       }
     }
 
@@ -251,7 +276,7 @@ class CreateIdempotencyGuard {
         final existing = await _findQuietly(doctype, uuid);
         if (existing != null) {
           _onResolved?.call(doctype, uuid, existing, payload);
-          return existing;
+          return asResolvedExisting(existing);
         }
       }
       rethrow;

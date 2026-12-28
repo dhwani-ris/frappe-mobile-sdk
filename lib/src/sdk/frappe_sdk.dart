@@ -28,6 +28,7 @@ import '../models/link_search_policy.dart';
 import '../models/offline_mode.dart';
 import '../models/offline_mode_notifier.dart';
 import '../models/session_user.dart';
+import '../models/unsynced_work.dart';
 import '../query/unified_resolver.dart';
 import '../services/auth_service.dart';
 import '../services/local_writer.dart';
@@ -62,10 +63,32 @@ class FrappeSDK {
   /// to `docstatus=1` on sync).
   final PayloadTransformerFn? payloadTransformer;
 
+  /// Send each document as soon as possible and its attachments afterwards, so
+  /// a slow or stuck file does not hold back the record. Default false: a
+  /// document waits until all of its attachments have uploaded.
+  ///
+  /// The document is not counted as synced until its attachments are on the
+  /// server. Until then, people using the server see it without them, and
+  /// server code that runs on save runs twice. Attachments in mandatory
+  /// fields, and those of a document about to be submitted, still go first.
+  final bool sendDocumentsBeforeAttachments;
+
   /// Called when SQLite FFI initialization fails before the MethodChannel
   /// fallback activates. Use to record a non-fatal Crashlytics event.
   /// The SDK continues normally on the MethodChannel path regardless.
   final void Function(Object, StackTrace)? onFfiInitFailure;
+
+  /// Linked doctypes that are not downloaded for offline use.
+  ///
+  /// The offline download follows every Link field, and the Link fields of
+  /// what it finds. A single Link to `User` therefore also brings in `Role
+  /// Profile`, `Module Profile`, `User Type`, `DocType` and many more, and the
+  /// device asks for all of them again at each sync. List `User` here when no
+  /// form needs a user picker offline.
+  ///
+  /// The value of the Link field itself is still stored and sent. Doctypes of
+  /// the Mobile Configuration and child tables are always downloaded.
+  final Set<String> skipLinkedDoctypes;
 
   /// Rows per page for `PullEngine`. Default 500. Increase for servers with
   /// fast response times and large doctypes; decrease if requests time out.
@@ -242,8 +265,10 @@ class FrappeSDK {
     required this.baseUrl,
     this.databaseAppName,
     this.payloadTransformer,
+    this.sendDocumentsBeforeAttachments = false,
     this.onFfiInitFailure,
     this.onResolvedExisting,
+    this.skipLinkedDoctypes = const {},
     this.pullPageSize = 500,
     this.syncServicePageSize = 1000,
     this.listChildDocsPageSize = 1000,
@@ -273,6 +298,7 @@ class FrappeSDK {
     ),
     http.Client? httpClient,
     this.onResolvedExisting,
+    this.skipLinkedDoctypes = const {},
     this.pullPageSize = 500,
     this.syncServicePageSize = 1000,
     this.listChildDocsPageSize = 1000,
@@ -282,6 +308,7 @@ class FrappeSDK {
     this.tamperProtectionChecks = const {},
     this.tamperProtectionRestartGapMs = 600000,
     this.linkSearchPolicy = const LinkSearchPolicy(),
+    this.sendDocumentsBeforeAttachments = false,
   }) : databaseAppName = null,
        payloadTransformer = null,
        onFfiInitFailure = null {
@@ -305,7 +332,11 @@ class FrappeSDK {
     // (e.g. getOrCreateMobileUuid, restoreSession) won't throw "not
     // initialized" if called from any production code path under test.
     _authService = AuthService.forTesting(_client!, database: database);
-    _metaService = MetaService(_client!, _database!);
+    _metaService = MetaService(
+      _client!,
+      _database!,
+      skipLinkedDoctypes: skipLinkedDoctypes,
+    );
     final testMetaService = _metaService!;
     final testMetaFn = testMetaService.getMeta;
     // `currentUserId` is read lazily, so it is safe that `_sessionUserService`
@@ -395,6 +426,9 @@ class FrappeSDK {
     final inFlight = _initInFlight;
     if (inFlight != null) return inFlight.future;
     final completer = Completer<void>();
+    // Only a caller that joins listens to it. This caller gets the error from
+    // the rethrow, and without `ignore` it would also show up as unhandled.
+    completer.future.ignore();
     _initInFlight = completer;
     try {
       await _doInitialize(autoRestoreAndSync);
@@ -453,7 +487,11 @@ class FrappeSDK {
     _modeNotifier = OfflineModeNotifier(resolvedMode);
     _syncCompleteController = StreamController<void>.broadcast();
 
-    _metaService = MetaService(_client!, _database!);
+    _metaService = MetaService(
+      _client!,
+      _database!,
+      skipLinkedDoctypes: skipLinkedDoctypes,
+    );
     final rawDb = _database!.rawDatabase;
     // Create + restore the session user BEFORE building the sync engine: the
     // push-engine error-log capture holds onto this reference, so it must be
@@ -494,14 +532,8 @@ class FrappeSDK {
       client: _client!,
       metaResolver: metaFn,
       runPullFn: _runPullForController,
-      applyServerDoc: (doctype, doc) async {
-        final serverName = doc['name'] as String? ?? '';
-        await _repository!.applyServerDocument(
-          doctype: doctype,
-          serverName: serverName,
-          data: doc,
-        );
-      },
+      applyServerDoc: (doctype, doc) =>
+          _repository!.replaceWithServerDocument(doctype: doctype, data: doc),
       runPullForDoctypes: _runPullForDoctypesViaController,
       // mobile_control is a hard SDK dependency (server-side Frappe app
       // providing JWT auth + mobile_uuid injection + dedup-on-INSERT).
@@ -514,6 +546,7 @@ class FrappeSDK {
       // each doctype's pull loop runs.
       schemaReconciler: _repository!.reconcileParentTableForMeta,
       payloadTransformer: payloadTransformer,
+      sendDocumentsBeforeAttachments: sendDocumentsBeforeAttachments,
       pullPageSize: pullPageSize,
       // Supplies error-log capture with the current user identity + roles.
       sessionUserService: _sessionUserService,
@@ -919,8 +952,15 @@ class FrappeSDK {
     return ok;
   }
 
-  /// Logout and fully wipe local DB state. Set [clearDatabase] = false to
-  /// keep every table untouched (e.g. when the caller drives its own teardown).
+  /// Work that exists only on this device and that [logout] would destroy.
+  /// Throws when the local database cannot be read. `confirmLogout` uses this
+  /// to warn the user; call it yourself if you build your own logout screen.
+  Future<UnsyncedWork> unsyncedWork() => repository.unsyncedWork();
+
+  /// Logout and fully wipe local DB state, **without asking**: unsynced
+  /// documents and attachments are lost. Call `confirmLogout` first. Set
+  /// [clearDatabase] = false to keep every table untouched (e.g. when the
+  /// caller drives its own teardown).
   ///
   /// **Full nuke:** drops every application-owned table — including
   /// `doctype_meta` and `sdk_meta` — and rebuilds the base schema from

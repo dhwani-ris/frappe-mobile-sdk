@@ -7,6 +7,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading from 2.0.0-beta.5
+
+Nothing was removed, and no signature changed in a way that stops an app from compiling. These behave differently; the sections below have the details:
+
+- `OfflineRepository.getDirtyDocuments()`, `SyncService.getSyncStats()` and `UnifiedResolver.count()` throw when the local database cannot be read. They used to return nothing or 0.
+- `WorkflowService.applyWorkflow` returns the document itself. If your app reads `result['message']`, read `result`.
+- `preserveChildIdentity` returns every value of the old row with the submitted ones on top. If your app has its own row form, submit a field that the user cleared as `null` or `''`; leaving it out keeps the old value.
+- A child row in a push carries the server's `name`. A `payloadTransformer` that builds child rows itself should keep it.
+- A Data field with the option Email, Phone, Name or URL refuses what Frappe refuses.
+- A form has its own copy of the child rows, and after a save `FormScreen` builds on what it saved. If your app changes `document.data` in place while the form is open, pass a new `Document` or return the change from `onFieldChange`.
+- In online mode, a `FormScreen` with an `api` and a `syncService` says "Saved successfully" after a save, as one without a `syncService` does. It said "Document saved successfully". Check this if your app translates the text or looks for it in a test.
+
+### Added
+
+- **`FormScreen.roundNumbersOnSave`, `DocumentListScreen.sessionUser` and `DocumentListScreen.roundNumbersOnSave`, and a `roundNumbersOnSave` argument on `FrappeFormRenderer.renderForm` / `navigateToForm`.** All default to off / null, so nothing changes unless a host passes them.
+- `confirmLogout(context, sdk)`: the same guarded question for apps with their own logout button. `FrappeSDK.logout()` still wipes without asking, so call this first.
+- `FrappeSDK.unsyncedWork()`: documents per doctype and attachments that exist only on the device, including attachments that failed or were refused.
+- `showLogoutGuardDialog` and `showForceLogoutConfirm` take an optional `attachmentCount`. `showForceLogoutConfirm` accepts `perDoctypeCounts: null` when the counts could not be read.
+- **`FrappeSDK(sendDocumentsBeforeAttachments: true)`** sends each document without waiting for its attachments, so a slow or stuck file no longer holds back the record. Every queued document goes first, then the attachments. The document stays unsynced on the device until all of its attachments are on the server. Off by default. See "Sending documents first" in `doc/OFFLINE_FIRST.md` for when attachments still go first.
+  - One file that the server refuses, or that never uploads, does not keep the document's other files off it. The row stays `blocked` and names the stuck file.
+  - Files in mandatory fields go with the document, and the others follow. A field with a `mandatory_depends_on` rule counts as mandatory.
+- **`FrappeSDK(skipLinkedDoctypes: {'User'})`** stops the offline download at the listed doctypes. One Link to `User` otherwise brings in dozens of framework doctypes, and each sync asks for them again. Nothing is skipped by default.
+- **An app can put its own name and logo on the login screen.** `LoginScreenStyle` takes `header`, `footer`, `title`, `loginLabel` and `showAppBar`. Without them the screen looks as before.
+- `client.rest.call` and `client.rest.callPublic` take a `timeout` for that one call.
+- `SyncMode` is exported from the package.
+
+### Changed
+
+- **The Data checks for Email, Phone, Name and URL options now follow Frappe's own rules exactly** (`BaseDocument._validate_data_fields`). The legacy form and `FormController` validation both run them.
+  - The checks are ports of `split_emails`, `validate_email_address`, `validate_name`, `validate_phone_number` and `validate_url` (`frappe/utils/__init__.py`, version-15), checked by executing Frappe's own functions: of about 35,000 fuzzed Email and URL values, none that Frappe accepts is refused.
+  - **Name** follows Python's `\w`: letters, numbers and `_` of any script, but not combining marks. A name with a vowel sign or virama (`किशोर`, `प्रिया`) or with a combining accent is refused, because the server refuses it; a precomposed accent passes.
+  - **Email**: every comma separates a part, quoted or not, so `"Doe, John" <j@example.com>` is refused, as on the server. A line break or tab is a space, so two addresses on two lines are refused. Text after a valid address (`a@example.com.`) passes, because Frappe matches from the start only. A value with quotes, comments or groups is refused only when it cannot hold an address; the server decides the rest.
+  - **URL** follows `urlparse`: a scheme with a host or path (`foo:bar` and `mailto:` pass), or a value starting with `/`. A host with an unpaired bracket is refused.
+  - Name, Phone and URL refuse a value of spaces only, as Frappe does. An Email list with no address passes.
+- **Saving while a photo is still uploading:** `FormScreen`'s Save and a child-table row's Save show a spinner and are off while the form waits. The wait now ends after 6 minutes even if the work has not, and the form saves as the fields stand. The SDK's own upload gives up after 5 minutes and the photo is then kept as a local file queued at save, so the bound only cuts work with no limit of its own, such as a host `uploadFile` without a timeout. A later Save waits again.
+- **The `image` constraint is `^4.10.1`**, the version the photo shrink was tested with (was `^4.2.0`). The package reads the EXIF and encodes the JPEG; the decode and resize run in Flutter's engine (`dart:ui`).
+- **`OfflineRepository.getDirtyDocuments()`, `SyncService.getSyncStats()` and `UnifiedResolver.count()` now throw when the local database cannot be read.** They used to return an empty list or 0. A table that does not exist yet still counts as 0, and a doctype without one is still skipped. If your app calls these outside a `try`, handle the error.
+- **Rows that failed because the server could not be reached are sent again by the next push.** So are rows that waited for another record or for a file. They used to wait for "Retry all" or a new save. A record the server refused, or whose file it refused, still waits for the user. Answers 429, 502, 503 and 504 now count as "could not be reached". ([#164])
+- **`SyncState.lastSyncAt` moves only when the pull worked.** It used to move after every pull, also when nothing came down. A doctype the server refuses for good, or no longer has, does not hold it back. ([#149])
+- **A child row in a push now carries the row's server `name`**, and `idx` starts at 1. Servers keep the row in place of deleting and creating it again. A `payloadTransformer` that rebuilds child rows should keep `name`. ([#165])
+
+### Fixed
+
+- **An error of `FrappeSDK.initialize()` that the app caught was raised a second time as unhandled**, so crash reporting recorded a crash that the app had handled.
+- **`__user`, `user` and `user_fullname` defaults resolved to null in the SDK's own screens.** `DocumentListScreen`, `FrappeFormRenderer` and `MobileHomeScreen` opened forms without the signed-in user. `FrappeFormRenderer` and `MobileHomeScreen` now pass `FrappeSDK.sessionUser`; a host building `DocumentListScreen` itself passes `sessionUser:`. A child-table row form now gets the parent form's `sessionUser` and `roundNumbersOnSave`, so a new row's own defaults resolve too.
+- **A shrunk photo's copy was left on the device.** The shrink writes it to a `downscaled_` folder next to the picked file. The image field now removes that folder as soon as the photo is in the attachment store (uploaded, kept for the queue, refused or failed); the field's value and the uploaded file are the attachment-store copy, so neither is touched. A host that calls `downscalePickedImage` directly owns the folder.
+- The doc comments of `readCappedMediaBody` and `FormScreenStyle` are back on their own declarations; one had been left above `mediaFetchRequest`. No code change.
+- **`MobileHomeScreen` no longer discards unsynced work after one "Are you sure?".** Its Logout wiped every table and every staged attachment without checking for unsynced records. It now counts them first, offers "Sync now", and asks the user to type LOGOUT before discarding any. With nothing unsynced, the question is the same as before.
+- **A failed local read no longer shows "All documents synced".** `OfflineRepository.getDirtyDocuments()` returned an empty list when the database could not be read, and `SyncStatusScreen` showed a green tick for it. The screen now says that the records could not be read and offers "Try again". On `MobileHomeScreen`, a doctype that could not be counted shows an error in place of "all synced" or "No records yet".
+- **A document deleted while one of its attachments was still queued is now deleted on the server.** The delete failed every time with "Unresolved attachment marker", so the document stayed on the server.
+- **A field added to a child table on the server never reached the device.** Child table definitions came with their form but were not stored, so the device kept the first copy for ever and dropped the new field when it pulled. They are now stored with the form, and the local table gets the new columns. A device that was set up by an older version fetches its forms once more to catch up. Records that are already on the device show the new field after they are pulled again. ([#181])
+- **`MetaService.ensureUpToDate` reported a new field but did not add its column**, so the next pull or save of that doctype failed. ([#146])
+- A new field whose name is an SQL keyword, such as `order` or `group`, could not be added to an existing local table.
+- **An edit made while the record's first push was running was lost.** It was queued as a second create, answered with the existing record and dropped. It is now sent as an update, also when an older version of the SDK left it in the queue. The same holds for a record edited after an attempt whose answer never arrived, and for one saved at the moment a push of it finishes. ([#167])
+- **A create whose answer was lost could be parked as refused, or make a second record.** Before it sends a create again, the push asks the server whether the record is already there. If the user has corrected the record since, the correction is sent as an update. `CreateIdempotencyGuard` treats `UniqueValidationError` the same way. ([#169], and the offline half of [#170])
+- **An update wrote empty values over fields that the device had never received**, and an empty table deleted every row of that table on the server. Such fields are now left out. ([#175])
+- **Tree doctypes:** a push no longer sends `lft`, `rgt` and `old_parent`, which could put old tree positions back on the server. ([#176])
+- **Child rows could change their order on the server**, because rows were numbered from 0 and Frappe gives the first two the same position.
+- **Editing a child row emptied the values that the row's form does not show.** They are kept, as Desk does. ([#166])
+- **A read-only child row could not be scrolled, and its attachments could not be opened.** ([#192])
+- **Deleting a record whose create got no answer left it on the server.** The delete now looks the record up first and deletes it there. When the server does not have it, nothing is sent, and the create is not tried again. When the server refuses to say, the delete stays in the queue with the reason.
+- **A record that was deleted and saved again before the next push was deleted on the server, and the save was lost.** The save now takes back a delete that still waits, or that was on its way and failed. When the delete had already reached the server, the record is created again. Files that waited for their upload go with the delete, so the user has to pick them again.
+- **"Discard local edits" in a sync conflict did nothing.** `ConflictAction.pullAndOverwriteLocal` fetched the server's copy but did not store it, because the record still counted as edited. The server's copy now replaces the edit and the files queued with it. When the device cannot store that copy, the edit and its files stay.
+- **Deleting a record that the server no longer has stayed in the queue for ever.** It now counts as done. ([#184])
+- **A record edited and submitted offline could be submitted without the edit.** When the edit was refused or got no answer, the submit still went, the server submitted its old copy, and the edit could never be saved. A submit or cancel now waits until the save before it has arrived. A submit that waits is dropped when the user deletes the record or takes the server's copy.
+- **A record submitted offline whose create the server refused could not be corrected in `FormScreen`.** It was read-only. It can now be edited for as long as the create is refused. A record that the server already has stays read-only, because the device cannot tell whether it was submitted there.
+- **A file the server refused stopped the files after it from uploading.** They now upload, and files that failed before are tried last.
+- **Two files with the same name could get mixed up when the device uploaded them at once.** Frappe buffers an upload in a temporary file named after it, so one upload failed with a 500, or a record got the other one's picture. Uploads with the same name now go one after the other.
+- **A removed child row whose file was still queued held the document back for ever**, although no row used the file. The file now leaves the queue with its row.
+- **A workflow action in `FormScreen` could empty the document.** The form saved the server's reply with its `{"message": ...}` envelope, so every field was blank. In offline mode the next sync sent the blanks to the server. In online mode the form tried to create a second document.
+  - `WorkflowService.applyWorkflow` returns the document itself, with or without the envelope. If your app read `result['message']`, read `result`.
+  - The form stores the returned document as synced and does not send it again. An action that cancels a document no longer ends with an error. ([#182], except for a document with an unsent edit: the server's copy still replaces the edit and is sent.)
+  - When the reply is not this document, the form shows an error and leaves the local copy as it is.
+  - An edit saved after the action builds on the returned document, not on the one from before it.
+- **Saving again in `FormScreen` in online mode could lose the edit or fail.**
+  - When the answer to a create was lost, the next save was told that the record exists and showed "Saved successfully", but what the user had changed since was not sent. It is now sent as an update. When the user has changed nothing on the same open screen, no update is sent, because a user may be allowed to create a record but not to change it. After a restart the form cannot tell what the user changed, so it sends each value that differs from the server's.
+  - A second save on the same open screen was refused when the record had a `modified`, and without one it did not clear a field that the first save had filled. The form now builds on the document that the server returned to the first save, and does not send back a value that the server has changed.
+  - When the host showed another document in the same `FormScreen` before the server had answered, the answer was stored as that document.
+  - A `FormScreen` with a `syncService`, such as the one that `FrappeFormRenderer.navigateToForm` opens, had the first two problems too, because it saved in another way. It now saves like one without. As before, such a save leaves a submittable record a draft and keeps no copy on the device.
+  - A row added to a child table was sent without its server name by the next save on the same screen, so the server deleted the row and made a new one.
+  - A save counted as failed when the server had stored the record but the device could not store its copy.
+  - A record is read-only on the screen once the save has submitted it.
+- **The legacy form forgot what was typed when the host rebuilt it with an equal copy of a document that has child rows.** The copy now counts as the same data.
+- **The reactive form (`FormBuilderMode.reactive`) kept old values:**
+  - after a workflow action, so the next save sent the old values and the old state back;
+  - when a host gave the same `FormScreen` another document, so a save wrote the first document's values into the second.
+  - When a host gives it newer data of the same document while the user is typing, the next save now takes the new values of the fields that the user has not changed.
+- **Opening the local database no longer depends on `execute` accepting a statement that returns a row.** `PRAGMA mmap_size` answers with the new size. SQLCipher on Android refuses such a statement in `execute`, so an app that opened its database encrypted could not start. It is now sent as a query.
+- **Opening a record replaced a stored value with the fetched one on a field with "Fetch if Empty".** The stored value now stays, as in Desk, also behind a Link that is fetched itself.
+- **A list or a count with many fields or a long filter could fail with a 403.** Some CDNs refuse a long URL. `DoctypeService.list` and `count` now send the request as a POST when its query string is longer than 2,048 characters. It is tried again like a GET when the connection drops.
+- **A Link value taken from the server in a merge could hold the record back for ever**, when the device's own value was a record that had not been sent yet.
+- Sync errors are shown as readable text, not as a raw exception or an HTML page.
+
+## [2.0.0-beta.5] - 2026-10-24
+
 ### Changed
 
 - **Online-first Link pickers search the server, so every record of a large target is reachable.**
@@ -103,7 +198,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A photo that fails to upload does not block the save: the wait ends and the form saves as the field stands.
   - A form with nothing uploading saves at once, as before.
 - **A photo or file was lost when its tab was left while it uploaded.** A tab that is off screen is disposed, so when the upload finished, the field's state was gone: the update threw, `onChanged` never ran, and the record saved without the new file. A replaced file had already been reclaimed. `ImageField` and `AttachField` now hand the new value to `onChanged` first, update the field only while it is mounted, and reclaim the replaced file only after the new one is committed. A failing reclaim is logged and no longer reported as a failed pick.
+- **A negative value in a `non_negative` numeric field is refused on the device, as Frappe refuses it on save.** It used to save offline and then fail at sync. The Int, Float, Currency or Percent field shows "Value cannot be negative for {label}" and Save is blocked.
 - **`non_negative` was not enforced in reactive (`FormController`) mode.** A negative value in a non-negative Int, Float, Currency or Percent field passed validation, saved locally and was refused at sync. `FormController` validation now refuses it with the same message as the legacy form.
+- **`set_only_once` fields lock once the document is saved, and virtual fields are read-only, as in Desk** (`frappe.perm.get_field_display_status`).
+  - An edit to a `set_only_once` field on a synced record used to fail at sync (`CannotChangeConstantError`), and an edit to a virtual field was discarded by the server.
+  - "Saved" now also covers a record read from the offline store, which carries `server_name` rather than `name`. The same check feeds `__islocal` in `depends_on`, so `eval:!doc.__islocal` fields show on synced records. An offline record that has not synced yet is still new.
+  - `DocField.setOnlyOnce` reads the flag from the raw meta, so it survives meta round trips. Both form engines apply it.
+- **Data fields with Email, Phone, Name or URL options are checked before save**, with Frappe's messages, as `BaseDocument._validate_data_fields` checks them on the server. An invalid value used to save offline and then fail at sync.
+- **Dates are saved in Frappe's format, and an empty date as `null`.**
+  - Date pickers now emit `YYYY-MM-DD`, and Datetime pickers `YYYY-MM-DD HH:mm:ss`. Both used to emit ISO text (`2026-10-13T00:00:00.000`), and an empty optional date was saved as `''`.
+  - A stored `''` crashed the picker when the document was opened again. Documents already saved with `''` or ISO text now open.
+  - Clearing a Time field now saves `null`. It used to report nothing, so the old time stayed.
+- **Long read-only Text, Small Text and Long Text values can be scrolled** (#119). They used to be cut off. A field keeps its state when `read_only_depends_on` flips it, and a drag past either end of the text scrolls the page.
 
 ### Changed
 
@@ -116,6 +222,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The migration blanks the row with `secure_delete` on and then runs a TRUNCATE checkpoint, so the old token bytes are not left in free pages or the WAL.
   - `AuthService.forTesting` takes an optional `storage`.
 - **Tokens and passwords are no longer logged.** `login` and `verifyLoginOtp` logged the full access token through `dart:developer` `log`. Those lines are removed. The debug-mode request tracer (`[Frappe API]`) printed request bodies verbatim, including the login password, the OTP and the refresh token; credential-named fields (`password`, `otp`, `*token*`, `*secret*`, `api_key`, and a whole key named `key` or `code`) are now replaced with `REDACTED` in traced bodies, query parameters and URLs. String bodies are covered too: form-encoded and JSON text, JSON held as a string inside a map or query value, and error response bodies.
+
+### Contributors
+
+- @RamanMishraDhwani: read-only text fields that scroll (#119).
+- @sunandan89: login tokens kept in secure storage only, and credentials redacted in the request tracer (#132).
+- @ankitDhwani: Link search, the Desk-parity fixes (#130), image optimisation and the photo size limit (#131), and the rest of #142.
+- Reported by @chitranshijain-stack (#127, #128, #129) and @RamanMishraDhwani (#120). Reviewed by @deepak-dhwani.
 
 ## [2.0.0-beta.4] - 2026-09-21
 
@@ -646,3 +759,18 @@ Major release: offline-first foundation, server-driven offline-mode toggle, and 
 
 [2.0.0]: https://github.com/dhwani-ris/frappe-mobile-sdk/releases/tag/v2.0.0
 [1.0.0]: https://github.com/dhwani-ris/frappe-mobile-sdk/releases/tag/v1.0.0
+
+[#146]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/146
+[#149]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/149
+[#164]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/164
+[#165]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/165
+[#166]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/166
+[#167]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/167
+[#169]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/169
+[#170]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/170
+[#175]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/175
+[#176]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/176
+[#181]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/181
+[#182]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/182
+[#184]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/184
+[#192]: https://github.com/dhwani-ris/frappe-mobile-sdk/issues/192

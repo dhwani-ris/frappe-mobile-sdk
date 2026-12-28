@@ -368,6 +368,15 @@ void main() {
     expect(await svc.getSyncStats(), {'dirty': 0, 'deleted': 0, 'total': 0});
   });
 
+  test('getSyncStats throws when the database cannot be read, in place of '
+      'zeros', () async {
+    await db.rawDatabase.execute('DROP TABLE doctype_meta');
+    await expectLater(
+      _Online(client, repo, db).getSyncStats(),
+      throwsA(isA<DatabaseException>()),
+    );
+  });
+
   test('getSyncStats on an empty outbox is all zeros', () async {
     expect(await _Online(client, repo, db).getSyncStats(), {
       'dirty': 0,

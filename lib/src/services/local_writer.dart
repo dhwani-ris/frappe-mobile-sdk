@@ -11,6 +11,7 @@ import '../database/daos/pending_attachment_dao.dart';
 import '../database/table_name.dart';
 import '../models/doc_type_meta.dart';
 import '../models/meta_resolver.dart';
+import '../models/pending_attachment.dart';
 import '../sync/child_table_info.dart';
 import '../utils/media_store.dart';
 import '../utils/attachment_paths.dart';
@@ -398,11 +399,22 @@ class LocalWriter {
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
 
+    // What the saved child rows still use, to drop the queued attachments of
+    // the rows this save removed. Only child tables that can hold a file.
+    final attachmentChildDoctypes = <String>{};
+    final keptChildUuids = <String>{};
+    final keptAttachmentIds = <int>{};
+
     for (final entry in childInfos.entries) {
       final fieldname = entry.key;
       final childInfo = entry.value;
       final childTable = normalizeDoctypeTableName(childInfo.doctype);
       if (!await sqliteTableExists(txn, childTable)) continue;
+      if (childInfo.meta.fields.any(
+        (f) => kAttachmentFieldTypes.contains(f.fieldtype),
+      )) {
+        attachmentChildDoctypes.add(childInfo.doctype);
+      }
 
       // Columns this child table ACTUALLY has, which is not the same set as
       // the columns its meta declares. `saveDocument` heals drift on the
@@ -438,6 +450,7 @@ class LocalWriter {
         final childUuid = (rawChildUuid != null && rawChildUuid.isNotEmpty)
             ? rawChildUuid
             : _uuid.v4();
+        keptChildUuids.add(childUuid);
         final childServerName = cr['name']?.toString();
 
         final childRow = <String, Object?>{
@@ -479,6 +492,10 @@ class LocalWriter {
             rowDoctype: childInfo.doctype,
             fieldname: cn,
           );
+          if (v is String && v.startsWith(kPendingMarkerPrefix)) {
+            final id = int.tryParse(v.substring(kPendingMarkerPrefix.length));
+            if (id != null) keptAttachmentIds.add(id);
+          }
           childRow[cn] = v;
           if (isLinkFieldType(ct)) {
             childRow['${cn}__is_local'] =
@@ -493,6 +510,14 @@ class LocalWriter {
         );
       }
     }
+
+    await _dropAttachmentsOfRemovedRows(
+      txn,
+      mobileUuid,
+      childDoctypes: attachmentChildDoctypes,
+      keptChildUuids: keptChildUuids,
+      keptAttachmentIds: keptAttachmentIds,
+    );
   }
 
   /// Resolves Frappe's audit trio for a PARENT row. PARENT ONLY — child
@@ -662,5 +687,51 @@ Future<void> _dropQueuedAttachment(
     if (prior != null && prior.isNotEmpty && prior != keepPath) {
       await MediaStore.deleteOutboxCopy(prior);
     }
+  }
+}
+
+/// Deletes the attachments still queued for child rows that a save removed, and
+/// their staged files.
+///
+/// Every queued attachment of a document has to upload before the document
+/// counts as sent, so one that belongs to no row would hold it back for good.
+/// A row that came back under another uuid still names its attachment by id
+/// ([keptAttachmentIds]).
+Future<void> _dropAttachmentsOfRemovedRows(
+  Transaction txn,
+  String topParentUuid, {
+  required Set<String> childDoctypes,
+  required Set<String> keptChildUuids,
+  required Set<int> keptAttachmentIds,
+}) async {
+  if (childDoctypes.isEmpty) return;
+  final queued = await txn.query(
+    'pending_attachments',
+    columns: ['id', 'parent_uuid', 'parent_doctype', 'local_path'],
+    where: 'top_parent_uuid = ? AND parent_uuid != ? AND state != ?',
+    whereArgs: [topParentUuid, topParentUuid, AttachmentState.done.wireName],
+  );
+  for (final a in queued) {
+    if (!childDoctypes.contains(a['parent_doctype']) ||
+        keptChildUuids.contains(a['parent_uuid']) ||
+        keptAttachmentIds.contains(a['id'])) {
+      continue;
+    }
+    await txn.delete(
+      'pending_attachments',
+      where: 'id = ?',
+      whereArgs: [a['id']],
+    );
+    final path = a['local_path'] as String?;
+    if (path == null || path.isEmpty) continue;
+    // A row saved again under another uuid may have queued the same file.
+    final sameFile = await txn.query(
+      'pending_attachments',
+      columns: ['id'],
+      where: 'local_path = ?',
+      whereArgs: [path],
+      limit: 1,
+    );
+    if (sameFile.isEmpty) await MediaStore.deleteOutboxCopy(path);
   }
 }

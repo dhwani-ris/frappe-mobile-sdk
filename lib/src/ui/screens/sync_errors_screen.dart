@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../api/utils.dart';
 import '../../models/outbox_row.dart';
 import '../widgets/screen_helpers.dart';
+import '../widgets/sync_error_banner.dart' show humanizeOutboxError;
 
 /// List of currently-erroring outbox rows, grouped by doctype with
 /// per-row Retry / View error / Open actions and a header `Retry all`
@@ -86,7 +87,10 @@ class SyncErrorsScreen extends StatelessWidget {
                     return ListTile(
                       title: Text(r.mobileUuid),
                       subtitle: Text(
-                        '${r.errorCode?.name ?? ""} · ${r.errorMessage ?? ""}',
+                        [
+                          ?r.errorCode?.name,
+                          humanizeOutboxError(r).headline,
+                        ].join(' · '),
                       ),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,

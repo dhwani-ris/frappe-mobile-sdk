@@ -63,6 +63,7 @@ class FrappeClient {
     return QueryBuilder(this.doctype, doctype);
   }
 
+  /// Calls a Frappe API method. For a timeout of its own, use `rest.call`.
   Future<dynamic> call(
     String method, {
     Map<String, dynamic>? args,

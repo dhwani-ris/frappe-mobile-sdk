@@ -128,14 +128,41 @@ class AttachmentPipeline {
   /// Returns `pending_attachments.id` -> result for every row resolved in this
   /// pass. Throws [BlockedByUpstream] if any attachment cannot be resolved —
   /// that is the push gate.
+  ///
+  /// A file the server refuses does not stop the ones after it. A failed upload
+  /// does, because without a connection each further file would only add its own
+  /// retries. Files that failed before are tried last, the one tried longest ago
+  /// first, so one that never gets through does not keep the others waiting for
+  /// good.
+  ///
+  /// [only] limits the pass to these `pending_attachments` ids.
   Future<Map<int, AttachmentUploadResult>> resolveForTopParent(
-    String topParentUuid,
-  ) async {
-    final outstanding = await dao.findUnresolvedForTopParent(topParentUuid);
+    String topParentUuid, {
+    Set<int>? only,
+  }) async {
+    final outstanding = [
+      for (final p in await dao.findUnresolvedForTopParent(topParentUuid))
+        if (only == null || only.contains(p.id)) p,
+    ];
+    bool failedBefore(PendingAttachment p) => p.state == AttachmentState.failed;
+    int lastTried(PendingAttachment p) =>
+        p.lastAttemptAt?.millisecondsSinceEpoch ?? 0;
     final results = <int, AttachmentUploadResult>{};
-    for (final p in outstanding) {
-      results[p.id] = await _resolveOne(p);
+    BlockedByUpstream? refused;
+    for (final p in [
+      ...outstanding.where((p) => !failedBefore(p)),
+      ...outstanding.where(failedBefore).toList()
+        ..sort((a, b) => lastTried(a).compareTo(lastTried(b))),
+    ]) {
+      try {
+        results[p.id] = await _resolveOne(p);
+      } on BlockedByUpstream catch (e) {
+        final state = (await dao.findById(p.id))?.state;
+        if (state != AttachmentState.rejected) throw refused ?? e;
+        refused ??= e;
+      }
     }
+    if (refused != null) throw refused;
     return results;
   }
 
@@ -340,9 +367,16 @@ class AttachmentPipeline {
   /// document would push "successfully" with the literal string `pending:42`
   /// stored in Frappe. Under the push gate this should be unreachable; it
   /// exists so any future regression is loud instead of silent.
+  ///
+  /// [dropUnresolved] leaves those fields out instead, for a document sent
+  /// before its attachments (`PushEngine.sendDocumentsBeforeAttachments`). The
+  /// marker itself never reaches the wire either way. [droppable] limits that to
+  /// these `pending_attachments` ids: any other one still throws.
   static Map<String, Object?> inlinePayload(
     Map<String, Object?> payload, {
     required Map<int, AttachmentUploadResult> resolved,
+    bool dropUnresolved = false,
+    Set<int>? droppable,
   }) {
     final out = <String, Object?>{};
     for (final entry in payload.entries) {
@@ -351,6 +385,10 @@ class AttachmentPipeline {
         final id = int.tryParse(v.substring(kPendingMarkerPrefix.length));
         final r = id == null ? null : resolved[id];
         if (r == null) {
+          if (dropUnresolved &&
+              (id == null || droppable == null || droppable.contains(id))) {
+            continue;
+          }
           throw StateError(
             'Unresolved attachment marker "$v" for field "${entry.key}" '
             'reached the payload. The push gate should have blocked this '
@@ -364,6 +402,8 @@ class AttachmentPipeline {
             return inlinePayload(
               Map<String, Object?>.from(e),
               resolved: resolved,
+              dropUnresolved: dropUnresolved,
+              droppable: droppable,
             );
           }
           return e;

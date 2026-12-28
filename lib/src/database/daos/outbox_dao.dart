@@ -1,5 +1,6 @@
 import 'package:sqflite/sqflite.dart';
 import '../../models/outbox_row.dart';
+import '../../models/pending_attachment.dart';
 
 /// Outcome of [OutboxDao.recordSave]. Lets the caller decide whether the
 /// docs__ row should be tombstoned (`enqueued`) or hard-deleted
@@ -70,11 +71,16 @@ class OutboxDao {
   /// `conflict`, `paused` (the "collapsable" buckets). `in_flight` and
   /// `done` are never touched — a save during an in-flight push always
   /// inserts a fresh follow-up row.
+  ///
+  /// [mayBeOnServer] matters for a DELETE that finds a queued INSERT: true
+  /// when that INSERT was attempted before, so the document may be on the
+  /// server although no reply came. The DELETE is then queued too.
   Future<RecordSaveResult> recordSave({
     required String doctype,
     required String mobileUuid,
     required OutboxOperation operation,
     DateTime? createdAt,
+    bool mayBeOnServer = false,
   }) async {
     // recordSave reads existing outbox rows and conditionally writes
     // INSERT/DELETE updates. The collapse rules only hold if the read
@@ -100,8 +106,11 @@ class OutboxDao {
     if (operation == OutboxOperation.delete) {
       // DELETE collision rules: cancel any pending INSERT (with no
       // residual DELETE row), otherwise cancel UPDATEs and enqueue DELETE.
+      // A waiting SUBMIT goes with the UPDATE it waited for: sent alone, it
+      // would submit the server's copy, which then cannot be deleted. A
+      // waiting CANCEL stays, a submitted document needs it first.
       final hasInsert = existing.any((r) => r['operation'] == 'INSERT');
-      if (hasInsert) {
+      if (hasInsert && !mayBeOnServer) {
         await _db.delete(
           'outbox',
           where: _collapsableWhereClause,
@@ -109,18 +118,11 @@ class OutboxDao {
         );
         return RecordSaveResult.cancelledLocally;
       }
-      await _db.delete(
-        'outbox',
-        where:
-            'doctype = ? AND mobile_uuid = ? AND operation = ? '
-            'AND $_collapsableStateInClause',
-        whereArgs: [
-          doctype,
-          mobileUuid,
-          'UPDATE',
-          ..._collapsableStateWireNames,
-        ],
-      );
+      await _cancelWaiting(doctype, mobileUuid, const [
+        OutboxOperation.insert,
+        OutboxOperation.update,
+        OutboxOperation.submit,
+      ]);
       await insertPending(
         doctype: doctype,
         mobileUuid: mobileUuid,
@@ -132,8 +134,11 @@ class OutboxDao {
 
     if (operation == OutboxOperation.submit ||
         operation == OutboxOperation.cancel) {
-      // SUBMIT/CANCEL never collapse — they're docstatus transitions
-      // distinct from prior INSERT/UPDATE rows.
+      // SUBMIT/CANCEL never collapse into INSERT/UPDATE rows — they're
+      // docstatus transitions of their own. One that is still waiting is
+      // replaced, so the corrected save does not submit the document twice,
+      // and the new row is stamped after the save it belongs to.
+      await _cancelWaiting(doctype, mobileUuid, [operation]);
       await insertPending(
         doctype: doctype,
         mobileUuid: mobileUuid,
@@ -143,7 +148,9 @@ class OutboxDao {
       return RecordSaveResult.enqueued;
     }
 
-    // INSERT or UPDATE.
+    // INSERT or UPDATE. The user wants the document again, so a DELETE that
+    // still waits is not sent.
+    await _cancelWaiting(doctype, mobileUuid, const [OutboxOperation.delete]);
     final existingInsert = existing.firstWhere(
       (r) => r['operation'] == 'INSERT',
       orElse: () => const <String, Object?>{},
@@ -200,6 +207,37 @@ class OutboxDao {
     return RecordSaveResult.enqueued;
   }
 
+  /// Cancels a queued SUBMIT or CANCEL of this document that was not sent yet.
+  /// Used when the user discards the edit that it was waiting for.
+  Future<void> cancelWaitingDocstatusChange({
+    required String doctype,
+    required String mobileUuid,
+  }) => _cancelWaiting(doctype, mobileUuid, const [
+    OutboxOperation.submit,
+    OutboxOperation.cancel,
+  ]);
+
+  /// Cancels a queued create of a document that the user has deleted since.
+  Future<void> cancelWaitingCreate({
+    required String doctype,
+    required String mobileUuid,
+  }) => _cancelWaiting(doctype, mobileUuid, const [OutboxOperation.insert]);
+
+  Future<void> _cancelWaiting(
+    String doctype,
+    String mobileUuid,
+    List<OutboxOperation> operations,
+  ) => _db.delete(
+    'outbox',
+    where:
+        '$_collapsableWhereClause AND operation IN '
+        '(${List.filled(operations.length, '?').join(', ')})',
+    whereArgs: [
+      ..._collapsableWhereArgs(doctype, mobileUuid),
+      for (final o in operations) o.wireName,
+    ],
+  );
+
   /// Cancels every collapsable (non-in_flight, non-done) outbox row for
   /// this uuid. Used by [OfflineRepository.deleteDocument] when the
   /// caller wants to clear queued work explicitly.
@@ -249,6 +287,41 @@ class OutboxDao {
       orderBy: 'created_at ASC, id ASC',
     );
     return rows.map(OutboxRow.fromMap).toList();
+  }
+
+  /// Queues again the rows whose problem may have gone by itself:
+  /// - `failed` because the server could not be reached or was busy;
+  /// - `blocked` behind another record, or behind a file that did not upload.
+  ///   One whose file the server refused stays, because it needs another file,
+  ///   unless it has more files to upload.
+  ///
+  /// A refused record stays where it is. Sent again unchanged, it would be
+  /// refused again.
+  Future<void> requeueRetryable() async {
+    await _db.rawUpdate(
+      '''
+      UPDATE outbox SET state = ?
+       WHERE (state = ? AND error_code IN (?, ?))
+          OR (state = ? AND NOT EXISTS (
+                SELECT 1 FROM pending_attachments a
+                 WHERE a.top_parent_uuid = outbox.mobile_uuid AND a.state = ?))
+          OR (state = ? AND EXISTS (
+                SELECT 1 FROM pending_attachments a
+                 WHERE a.top_parent_uuid = outbox.mobile_uuid
+                   AND a.state NOT IN (?, ?)))
+      ''',
+      [
+        OutboxState.pending.wireName,
+        OutboxState.failed.wireName,
+        ErrorCode.NETWORK.wireName,
+        ErrorCode.TIMEOUT.wireName,
+        OutboxState.blocked.wireName,
+        AttachmentState.rejected.wireName,
+        OutboxState.blocked.wireName,
+        AttachmentState.rejected.wireName,
+        AttachmentState.done.wireName,
+      ],
+    );
   }
 
   Future<void> markInFlight(int id) async {

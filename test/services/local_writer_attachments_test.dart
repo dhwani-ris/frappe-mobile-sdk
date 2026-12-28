@@ -359,4 +359,57 @@ void main() {
       '/files/already.jpg',
     );
   });
+
+  group('a child row removed by a save', () {
+    Future<List<String>> queued() async => [
+      for (final r in await db.query('pending_attachments', orderBy: 'id'))
+        '${r['parent_fieldname']}:${r['state']}',
+    ];
+
+    test('takes its queued attachment and staged file along, and nothing '
+        'else', () async {
+      final root = await Directory.systemTemp.createTemp('removed_row');
+      MediaStore.overrideRootForTest(root.path);
+      addTearDown(() async {
+        MediaStore.overrideRootForTest(null);
+        if (await root.exists()) await root.delete(recursive: true);
+      });
+      final staged = await MediaStore.stageToOutbox(
+        File('${root.path}/r.jpg')..writeAsStringSync('R'),
+        nameGen: () => 'u1',
+      );
+      final data = saveData();
+      (data['items'] as List).first['receipt'] = staged;
+      await writer.writeParent(parentDoctype: 'Order', data: data);
+      expect(await queued(), contains('receipt:pending'));
+
+      final again = (await db.query('docs__order')).single;
+      await writer.writeParent(
+        parentDoctype: 'Order',
+        data: {
+          ...saveData(),
+          'photo': again['photo'],
+          'scan': again['scan'],
+          'items': <Map<String, dynamic>>[],
+        },
+      );
+      expect(await queued(), ['photo:pending', 'scan:pending']);
+      expect(File(staged).existsSync(), isFalse);
+    });
+
+    test('that comes back under another uuid keeps its attachment', () async {
+      await writer.writeParent(parentDoctype: 'Order', data: saveData());
+      final row = (await db.query('docs__order_item')).single;
+      await writer.writeParent(
+        parentDoctype: 'Order',
+        data: {
+          ...saveData(),
+          'items': [
+            {'label': 'row0', 'receipt': row['receipt']},
+          ],
+        },
+      );
+      expect(await queued(), contains('receipt:pending'));
+    });
+  });
 }

@@ -1,9 +1,24 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
+import '../database/daos/pending_attachment_dao.dart';
 import '../database/schema/system_columns.dart';
+import '../models/doc_type_meta.dart';
 import '../models/outbox_row.dart';
+import 'payload_serializer.dart';
 import 'push_error.dart';
+
+/// `docs__<doctype>.sync_op` of a document the server has accepted while its
+/// attachments are still on the device. The queued UPDATE row then carries only
+/// the attachments. Any later save overwrites it with INSERT/UPDATE, so an edit
+/// is always sent in full.
+const String kSyncOpAttachments = 'ATTACHMENTS';
+
+/// Key in `docs__<doctype>.push_base_payload` for the ids of the attachments
+/// the server has on the document. Only while [kSyncOpAttachments] applies.
+const String kSentAttachmentsKey = '__sent_attachments';
 
 /// Applies a successful Frappe push response to local state. Spec §5.2.
 ///
@@ -16,41 +31,110 @@ import 'push_error.dart';
 ///    `name` + `modified` for that idx slot.
 /// 3. Flips the originating outbox row to `done`, stamping its
 ///    `server_name` and `last_attempt_at`.
+///
+/// When the document was sent before its attachments
+/// (`attachmentsDeferredFor`), step 3 re-queues the row as an UPDATE that
+/// carries only the attachments, and the document stays `dirty`. That happens
+/// in the same transaction, so a crash cannot leave a document marked synced
+/// with a file still on the device. When one of them could not upload
+/// (`stuckAttachment`), the row is blocked on it instead.
 class ResponseWriteback {
   /// Apply in a fresh `db.transaction(...)`. Use this when no surrounding
   /// transaction is active (tests, single-shot callers). PushEngine routes
   /// through [WriteQueue] in production, which calls [applyInTxn] directly.
-  static Future<void> apply({
+  ///
+  /// Returns true when the row was re-queued to carry its attachments in the
+  /// next pass.
+  static Future<bool> apply({
     required Database db,
     required OutboxRow row,
     required String parentTable,
     required Map<String, String> childTablesByFieldname,
     required Map<String, dynamic> response,
-  }) async {
-    await db.transaction((txn) async {
-      await applyInTxn(
-        txn: txn,
-        row: row,
-        parentTable: parentTable,
-        childTablesByFieldname: childTablesByFieldname,
-        response: response,
-      );
-    });
+    Map<String, Object?>? sent,
+    DocTypeMeta? attachmentsDeferredFor,
+    String? stuckAttachment,
+  }) => db.transaction(
+    (txn) => applyInTxn(
+      txn: txn,
+      row: row,
+      parentTable: parentTable,
+      childTablesByFieldname: childTablesByFieldname,
+      response: response,
+      sent: sent,
+      attachmentsDeferredFor: attachmentsDeferredFor,
+      stuckAttachment: stuckAttachment,
+    ),
+  );
+
+  /// Keeps a document that the user saved again while its DELETE, [row], was on
+  /// the way. The server no longer has it, so that save has to create it.
+  /// Returns false when there is no such save.
+  static Future<bool> _createAgainIfSavedSince(
+    Transaction txn,
+    OutboxRow row,
+    String parentTable,
+  ) async {
+    final savedSince = await txn.update(
+      'outbox',
+      <String, Object?>{'operation': OutboxOperation.insert.wireName},
+      where:
+          'doctype = ? AND mobile_uuid = ? AND id > ? AND operation IN (?, ?)',
+      whereArgs: [
+        row.doctype,
+        row.mobileUuid,
+        row.id,
+        OutboxOperation.insert.wireName,
+        OutboxOperation.update.wireName,
+      ],
+    );
+    if (savedSince == 0) return false;
+    await txn.update(
+      parentTable,
+      <String, Object?>{
+        'server_name': null,
+        'push_base_payload': null,
+        'sync_op': OutboxOperation.insert.wireName,
+      },
+      where: 'mobile_uuid = ?',
+      whereArgs: [row.mobileUuid],
+    );
+    await txn.delete(
+      'outbox',
+      where: 'doctype = ? AND mobile_uuid = ? AND id <= ?',
+      whereArgs: [row.doctype, row.mobileUuid, row.id],
+    );
+    return true;
   }
 
   /// Apply using a caller-supplied transaction. PushEngine's WriteQueue
   /// path uses this so we don't nest `db.transaction(...)` (sqflite would
   /// deadlock).
-  static Future<void> applyInTxn({
+  ///
+  /// [sent] is the document as this push sent it
+  /// ([PayloadSerializer.snapshotForBase]), null when it sent only the name.
+  /// It becomes the base of an edit made in the meantime: what differs from it
+  /// is what the user changed since. The server's reply cannot tell, because
+  /// the server may have filled in values itself.
+  ///
+  /// [attachmentsDeferredFor] is the document's meta when it was sent without
+  /// its attachments, otherwise null. [stuckAttachment] says why one of them
+  /// did not upload. Returns true when the row was re-queued to carry them in
+  /// the next pass.
+  static Future<bool> applyInTxn({
     required Transaction txn,
     required OutboxRow row,
     required String parentTable,
     required Map<String, String> childTablesByFieldname,
     required Map<String, dynamic> response,
+    Map<String, Object?>? sent,
+    DocTypeMeta? attachmentsDeferredFor,
+    String? stuckAttachment,
   }) async {
     // DELETE: server sends no body. Hard-delete the local mirror and outbox
     // row — the tombstone is no longer needed once the server confirms.
     if (row.operation == OutboxOperation.delete) {
+      if (await _createAgainIfSavedSince(txn, row, parentTable)) return false;
       await txn.delete(
         parentTable,
         where: 'mobile_uuid = ?',
@@ -63,8 +147,14 @@ class ResponseWriteback {
           whereArgs: [row.mobileUuid],
         );
       }
-      await txn.delete('outbox', where: 'id = ?', whereArgs: [row.id]);
-      return;
+      // With everything else queued for it, for example an edit the server
+      // refused while the user deleted the document. It could never be sent.
+      await txn.delete(
+        'outbox',
+        where: 'doctype = ? AND mobile_uuid = ?',
+        whereArgs: [row.doctype, row.mobileUuid],
+      );
+      return false;
     }
 
     // Frappe usually returns the server-assigned id as `name`. Some
@@ -88,12 +178,11 @@ class ResponseWriteback {
     // handling".
     final more = await txn.rawQuery(
       '''
-      SELECT 1 FROM outbox
+      SELECT operation FROM outbox
        WHERE doctype = ?
          AND mobile_uuid = ?
          AND id != ?
          AND state IN (?, ?, ?, ?, ?)
-       LIMIT 1
       ''',
       [
         row.doctype,
@@ -106,7 +195,39 @@ class ResponseWriteback {
         OutboxState.conflict.wireName,
       ],
     );
-    final hasMore = more.isNotEmpty;
+    // Checked here, not when the document was sent: the user may have removed
+    // the attachment, edited the document or deleted it while it was in flight.
+    // A newer save already has its own row, which will carry the attachments.
+    final requeueForAttachments =
+        attachmentsDeferredFor != null &&
+        !more.any(
+          (r) => const {'INSERT', 'UPDATE', 'DELETE'}.contains(r['operation']),
+        ) &&
+        (await PendingAttachmentDao(
+          txn,
+        ).findUnresolvedForTopParent(row.mobileUuid)).isNotEmpty;
+    final hasMore = more.isNotEmpty || requeueForAttachments;
+
+    // Saved again while its create was on the way: that save saw no server name
+    // and queued a second INSERT. The document exists now, so it is an UPDATE.
+    // As an INSERT it would be answered with the existing document and the edit
+    // would be dropped.
+    final promoted =
+        row.operation == OutboxOperation.insert &&
+        await txn.update(
+              'outbox',
+              <String, Object?>{'operation': OutboxOperation.update.wireName},
+              where:
+                  'doctype = ? AND mobile_uuid = ? AND id != ? '
+                  'AND operation = ?',
+              whereArgs: [
+                row.doctype,
+                row.mobileUuid,
+                row.id,
+                OutboxOperation.insert.wireName,
+              ],
+            ) >
+            0;
 
     // Frappe assigns `owner` / `creation` on insert and `modified_by` on every
     // save, and the push response is the first place a client legitimately
@@ -155,10 +276,16 @@ class ResponseWriteback {
       <String, Object?>{
         'server_name': serverName,
         'modified': serverModified,
-        'sync_status': hasMore ? 'dirty' : 'synced',
+        // Deleted while this was on its way: it stays hidden until the DELETE
+        // has gone too.
+        if (!more.any((r) => r['operation'] == 'DELETE'))
+          'sync_status': hasMore ? 'dirty' : 'synced',
         if (!hasMore) 'sync_error': null,
         if (!hasMore) 'error_code': null,
         if (!hasMore) 'push_base_payload': null,
+        if (more.isNotEmpty && sent != null)
+          'push_base_payload': jsonEncode(sent),
+        if (promoted) 'sync_op': OutboxOperation.update.wireName,
         'sync_attempts': 0,
         ...auditValues,
       },
@@ -221,8 +348,54 @@ class ResponseWriteback {
       }
     }
 
+    if (requeueForAttachments) {
+      // What the server now holds is the merge base for the attachments push:
+      // this row, minus the attachments the server has not seen.
+      final accepted = (await txn.query(
+        parentTable,
+        where: 'mobile_uuid = ?',
+        whereArgs: [row.mobileUuid],
+        limit: 1,
+      )).first;
+      final base = await PayloadSerializer.snapshotForBase(
+        txn,
+        accepted,
+        attachmentsDeferredFor,
+      );
+      base[kSentAttachmentsKey] = [
+        for (final a in await PendingAttachmentDao(
+          txn,
+        ).findAllForTopParent(row.mobileUuid))
+          if (a.serverFileUrl != null) a.id,
+      ];
+      await txn.update(
+        parentTable,
+        <String, Object?>{
+          'sync_op': kSyncOpAttachments,
+          'push_base_payload': jsonEncode(base),
+        },
+        where: 'mobile_uuid = ?',
+        whereArgs: [row.mobileUuid],
+      );
+      await txn.update(
+        'outbox',
+        <String, Object?>{
+          'operation': OutboxOperation.update.wireName,
+          'state': stuckAttachment == null
+              ? OutboxState.pending.wireName
+              : OutboxState.blocked.wireName,
+          'error_code': null,
+          'error_message': stuckAttachment,
+        },
+        where: 'id = ?',
+        whereArgs: [row.id],
+      );
+      return stuckAttachment == null;
+    }
+
     // Outbox holds only owed-to-server work (Invariant 2). Delete the
     // row outright instead of marking it `done`.
     await txn.delete('outbox', where: 'id = ?', whereArgs: [row.id]);
+    return false;
   }
 }

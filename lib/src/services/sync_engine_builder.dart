@@ -196,6 +196,44 @@ Future<Map<String, dynamic>> dispatchHttpSend(
   }
 }
 
+/// Asks the server for the document an earlier create may have made (L3
+/// idempotency probe). Null when there is none.
+///
+/// Anything else is not "none". Throws [NetworkError] when the server did not
+/// answer, because it may the next time, and [ServerRejection] when it refused
+/// the question, for example because the user may not read the doctype or it has
+/// no `mobile_uuid` field.
+Future<Map<String, dynamic>?> lookupByMobileUuid(
+  FrappeClient client,
+  String doctype,
+  String mobileUuid,
+) async {
+  try {
+    final list = await client.doctype.list(
+      doctype,
+      filters: [
+        ['mobile_uuid', '=', mobileUuid],
+      ],
+      limitPageLength: 1,
+    );
+    final first = list.isEmpty ? null : list.first;
+    return first is Map ? Map<String, dynamic>.from(first) : null;
+  } catch (e, st) {
+    sdkLog('lookupByMobileUuid($doctype/$mobileUuid) failed — $e\n$st');
+    if (e is NetworkException ||
+        // The login has expired. After the next one it can be asked again.
+        e is AuthException && e.statusCode == 401 ||
+        e is FrappeException && isGatewayStatus(e.statusCode)) {
+      throw NetworkError(message: '$e');
+    }
+    final failure = e is FrappeException ? e : null;
+    throw ServerRejection(
+      status: failure?.statusCode ?? 500,
+      rawBody: failure?.responseBodyRaw ?? jsonEncode({'message': '$e'}),
+    );
+  }
+}
+
 /// Bundle of the engines + façade that `FrappeSDK` stashes after wiring.
 class SyncEnginePack {
   final SyncStateNotifier notifier;
@@ -231,6 +269,7 @@ class SyncEngineBuilder {
     SyncStateNotifier? sharedNotifier,
     SchemaReconcilerFn? schemaReconciler,
     PayloadTransformerFn? payloadTransformer,
+    bool sendDocumentsBeforeAttachments = false,
     int pullPageSize = 500,
     SessionUserService? sessionUserService,
   }) async {
@@ -298,34 +337,6 @@ class SyncEngineBuilder {
       String serverName,
     ) => client.doctype.getByName(doctype, serverName);
 
-    // ----- serverLookupByUuid (L3 idempotency probe) -----
-    Future<Map<String, dynamic>?> serverLookupByUuid(
-      String doctype,
-      String mobileUuid,
-    ) async {
-      try {
-        final list = await client.doctype.list(
-          doctype,
-          filters: [
-            ['mobile_uuid', '=', mobileUuid],
-          ],
-          limitPageLength: 1,
-        );
-        if (list.isEmpty) return null;
-        final first = list.first;
-        if (first is Map) {
-          return Map<String, dynamic>.from(first);
-        }
-        return null;
-      } catch (e, st) {
-        sdkLog(
-          'SyncEngineBuilder.serverLookupByUuid: lookup failed for '
-          '$doctype/$mobileUuid — $e\n$st',
-        );
-        return null;
-      }
-    }
-
     // ----- attachment uploader -----
     Future<Map<String, dynamic>> attachmentUploader(
       File file, {
@@ -375,11 +386,13 @@ class SyncEngineBuilder {
       childMetaResolver: metaResolver,
       send: send,
       serverFetcher: serverFetcher,
-      serverLookupByUuid: serverLookupByUuid,
+      serverLookupByUuid: (doctype, uuid) =>
+          lookupByMobileUuid(client, doctype, uuid),
       resolveServerName: resolveServerName,
       attachmentUploader: attachmentUploader,
       writeQueueResolver: writeQueueResolver,
       payloadTransformer: payloadTransformer,
+      sendDocumentsBeforeAttachments: sendDocumentsBeforeAttachments,
       // M3: drain() materialises + clears the collector; if flush() then fails
       // (e.g. network), those aggregated records are dropped, NOT re-queued.
       // This loss-on-failure is intentional — error logs are best-effort

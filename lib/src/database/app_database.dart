@@ -442,6 +442,15 @@ class AppDatabase {
     }
   }
 
+  /// Settings that return no row, so `execute` accepts them on Android.
+  @visibleForTesting
+  static const pragmasWithoutResult = [
+    'PRAGMA foreign_keys = ON',
+    'PRAGMA synchronous=NORMAL',
+    'PRAGMA cache_size=-32768',
+    'PRAGMA temp_store=MEMORY',
+  ];
+
   static Future<void> _onConfigure(Database db) async {
     final walResult = await db.rawQuery('PRAGMA journal_mode=WAL');
     final actualMode = walResult.isNotEmpty && walResult.first.values.isNotEmpty
@@ -454,11 +463,12 @@ class AppDatabase {
       );
     }
 
-    await db.execute('PRAGMA foreign_keys = ON');
-    await db.execute('PRAGMA synchronous=NORMAL');
-    await db.execute('PRAGMA cache_size=-32768');
-    await db.execute('PRAGMA mmap_size=268435456');
-    await db.execute('PRAGMA temp_store=MEMORY');
+    for (final pragma in pragmasWithoutResult) {
+      await db.execute(pragma);
+    }
+    // Answers with the new size. Android refuses `execute` for a statement
+    // that returns a row, and SQLCipher then fails to open the database.
+    await db.rawQuery('PRAGMA mmap_size=268435456');
   }
 
   /// Fresh-install path. Builds every table in its final v3 shape.

@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import '../../models/doc_field.dart';
 import '../../models/doc_type_meta.dart';
 import '../../models/session_user.dart';
+import '../../utils/create_attempts.dart' show withOwnRows;
 import '../../utils/data_option_validation.dart';
 import '../../utils/depends_on_evaluator.dart';
 import '../../utils/doc_identity.dart';
@@ -142,7 +143,8 @@ class FormController extends ChangeNotifier {
   };
 
   // ── construction helpers ────────────────────────────────────────────────
-  void _seedDefaults(Map<String, dynamic>? initialData) {
+  void _seedDefaults(Map<String, dynamic>? hostData) {
+    final initialData = hostData == null ? null : withOwnRows(hostData);
     if (initialData != null) {
       for (final k in _stdEvalFields) {
         // Seed on a NON-NULL value, not on key presence. `{'docstatus': null}`
@@ -360,7 +362,7 @@ class FormController extends ChangeNotifier {
           }
 
           // (b) fetch_from (async; the patched target re-enters via setValue).
-          _runFetchFrom(changed);
+          _runFetchFrom(changed, onOpen: _linksFetchedOnOpen.remove(changed));
 
           // (c) recompute UI state of direct dependents; a visible->false flip
           //     clears the field's value AND re-enqueues it (transitive cascade).
@@ -440,6 +442,7 @@ class FormController extends ChangeNotifier {
   /// initialData) that is the SOURCE of a fetch_from edge. Call once after
   /// [fetchLinkedDocument] is wired so an edit-form prefilled with a Link
   /// populates its fetch targets (e.g. patient_name/doctor from patient).
+  /// A `fetch_if_empty` target that has a value keeps it.
   /// Idempotent: re-fetching writes the same values via ChangeSource.system.
   void runInitialFetchFrom() {
     if (fetchLinkedDocument == null) return;
@@ -449,11 +452,15 @@ class FormController extends ChangeNotifier {
       final v = _rawValues[name];
       if (v == null || v.toString().trim().isEmpty) continue;
       if (_graph.fetchTargetsOf(name).isEmpty) continue;
-      _runFetchFrom(name);
+      _runFetchFrom(name, onOpen: true);
     }
   }
 
-  void _runFetchFrom(String changed) {
+  /// Fields that a fetch on open has just changed. Where one is a Link, the
+  /// fetch through it is still part of opening the document.
+  final Set<String> _linksFetchedOnOpen = {};
+
+  void _runFetchFrom(String changed, {bool onOpen = false}) {
     final targets = _graph.fetchTargetsOf(changed);
     if (targets.isEmpty || fetchLinkedDocument == null) return;
     final linkField = _meta.fields.firstWhere(
@@ -475,13 +482,14 @@ class FormController extends ChangeNotifier {
             (f) => f.fieldname == tgtName,
             orElse: () => DocField(fieldtype: '_missing_'),
           );
+          if (onOpen && tgt.keepsOnOpen(_rawValues[tgtName])) continue;
           final src = tgt.fetchFrom!.split('.')[1].trim();
           if (linked.containsKey(src)) {
-            setValue(
-              tgtName,
-              linked[src]?.toString(),
-              source: ChangeSource.system,
-            );
+            final value = linked[src]?.toString();
+            if (onOpen && _rawValues[tgtName] != value) {
+              _linksFetchedOnOpen.add(tgtName);
+            }
+            setValue(tgtName, value, source: ChangeSource.system);
           }
         }
       });
@@ -934,9 +942,12 @@ class FormController extends ChangeNotifier {
         .map((f) => f.fieldname)
         .whereType<String>()
         .toSet();
-    _rawValues.removeWhere(
-      (k, _) => !surviving.contains(k) && !k.endsWith('__is_local'),
-    );
+    // With the `__is_local` flags: they belong to the values that go away, and
+    // read against a new one they would hold the document back for ever.
+    _rawValues.removeWhere((k, _) => !surviving.contains(k));
+    // Nobody has typed the new values, so the fields must show them.
+    _lastSource.clear();
+    _linksFetchedOnOpen.clear();
     // dispose notifiers for removed fields
     for (final k in _valueNotifiers.keys.toList()) {
       if (!surviving.contains(k)) _valueNotifiers.remove(k)!.dispose();

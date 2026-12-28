@@ -306,8 +306,9 @@ void main() {
     );
     await outbox.markFailed(
       insertId,
-      errorCode: ErrorCode.NETWORK,
-      errorMessage: 'offline',
+      // Not a connection failure: those are queued again by the drain.
+      errorCode: ErrorCode.UNKNOWN,
+      errorMessage: 'server error',
     );
     await queue('u-d', OutboxOperation.delete, msOffset: 1);
 

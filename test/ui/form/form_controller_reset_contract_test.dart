@@ -32,6 +32,24 @@ void main() {
     },
   );
 
+  test('reset to other data forgets who changed a field and which Link held a '
+      'record of this device', () {
+    final c = FormController(
+      meta: _meta([
+        DocField(fieldname: 'region', fieldtype: 'Link', options: 'Region'),
+      ]),
+    );
+    c
+      ..setValue('region', 'local-uuid', source: ChangeSource.user)
+      ..setValue('region__is_local', 1);
+    c.reset(initialData: {'name': 'V-2', 'region': 'North'});
+    // A field keeps showing what a user typed until something else changes it.
+    expect(c.lastSourceOf('region'), isNull);
+    // Read as a local record, 'North' could never be sent.
+    expect(c.submitData.value, {'region': 'North'});
+    c.dispose();
+  });
+
   test(
     'reset(meta) disposes + drops focus nodes for removed fields (no leak)',
     () {

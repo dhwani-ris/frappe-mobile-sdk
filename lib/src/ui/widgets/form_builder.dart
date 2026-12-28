@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_form_builder/flutter_form_builder.dart';
@@ -14,6 +13,8 @@ import '../../constants/field_types.dart';
 import '../../services/link_option_service.dart';
 import '../../services/link_field_coordinator.dart';
 import '../../models/session_user.dart';
+import '../../sync/three_way_merge.dart';
+import '../../utils/create_attempts.dart' show withOwnRows;
 import '../../utils/date_helpers.dart';
 import '../../utils/depends_on_evaluator.dart';
 import '../../utils/doc_identity.dart';
@@ -626,7 +627,7 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
     super.initState();
     _formKey = GlobalKey<FormBuilderState>();
 
-    _formData.addAll(widget.initialData ?? {});
+    _formData.addAll(withOwnRows(widget.initialData ?? {}));
     _seedDefaults();
 
     _prefetchChildRowMeta();
@@ -759,7 +760,7 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
         if (field.fieldtype == 'Link' && field.fieldname != null) {
           final val = _formData[field.fieldname];
           if (val != null && val.toString().trim().isNotEmpty) {
-            _handleFetchFrom(field.fieldname!, val);
+            _handleFetchFrom(field.fieldname!, val, onOpen: true);
           }
         }
       }
@@ -1130,7 +1131,13 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
 
   /// Handles fetch_from: when a Link field changes, fetch the linked document
   /// and patch target fields (format: "link_field_name.source_field_name").
-  Future<void> _handleFetchFrom(String changedFieldName, dynamic value) async {
+  /// [onOpen]: the document was opened and nothing changed, so a
+  /// `fetch_if_empty` target keeps the value it has.
+  Future<void> _handleFetchFrom(
+    String changedFieldName,
+    dynamic value, {
+    bool onOpen = false,
+  }) async {
     if (widget.fetchLinkedDocument == null) return;
 
     final fieldsToUpdate = <DocField>[];
@@ -1166,6 +1173,10 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
 
       final updates = <String, dynamic>{};
       for (final targetField in fieldsToUpdate) {
+        if (onOpen &&
+            targetField.keepsOnOpen(_formData[targetField.fieldname])) {
+          continue;
+        }
         final parts = targetField.fetchFrom!.split('.');
         final sourceFieldName = parts[1].trim();
         if (linkedData.containsKey(sourceFieldName)) {
@@ -1196,7 +1207,7 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
           }
         }
         if (updatedFieldMeta?.fieldtype == FieldTypes.link) {
-          _handleFetchFrom(entry.key, entry.value.toString());
+          _handleFetchFrom(entry.key, entry.value.toString(), onOpen: onOpen);
         }
       }
     } catch (e) {
@@ -1681,6 +1692,10 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
               parentFormData: effectiveParentFormData,
               getLinkFilterBuilder: widget.getLinkFilterBuilder,
               cascadeProgrammaticChanges: widget.cascadeProgrammaticChanges,
+              // A new row gets its own `__user` defaults, as Desk's
+              // add_child does, and rounds like the parent form.
+              sessionUser: widget.sessionUser,
+              roundNumbersOnSave: widget.roundNumbersOnSave,
             )
           : null,
       onButtonPressed: widget.onButtonPressed,
@@ -2031,7 +2046,9 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
   @override
   void didUpdateWidget(FrappeFormBuilder oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final initialDataChanged = !mapEquals(
+    // Child rows included: a host may decode the same document again in every
+    // build, and that is no reason to forget what is typed or saved.
+    final initialDataChanged = !ThreeWayMerge.deepEquals(
       oldWidget.initialData,
       widget.initialData,
     );
@@ -2045,7 +2062,7 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
       _formKey = GlobalKey<FormBuilderState>();
       _formData.clear();
       if (widget.initialData != null) {
-        _formData.addAll(widget.initialData!);
+        _formData.addAll(withOwnRows(widget.initialData!));
       }
       _seedDefaults();
       if (widget.linkOptionService != null && widget.useLinkFieldCoordinator) {
@@ -2102,13 +2119,30 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
   /// uploading, so a submit does not read the field from before it landed.
   /// False when the form went away meanwhile, or when a submit is already
   /// waiting, so a second tap does not submit twice.
+  ///
+  /// Gives up after [kFieldWorkSaveTimeout] and returns true, so the form
+  /// saves as the fields stand rather than never. A [FieldWorkWaitScope]
+  /// above the form hears that it is waiting, for its Save button.
   Future<bool> _waitForFieldWork() async {
     if (_waitingForFieldWork) return false;
     _waitingForFieldWork = true;
+    final waiting = FieldWorkWaitScope.maybeOf(context);
+    waiting?.value = true;
     try {
-      await _pendingFieldWork.whenIdle();
+      final idle = await _pendingFieldWork.whenIdle(
+        timeout: kFieldWorkSaveTimeout,
+      );
+      if (!idle) {
+        sdkLog(
+          'FrappeFormBuilder(${widget.meta.name}): field work still running '
+          'after ${kFieldWorkSaveTimeout.inMinutes} min; saving the fields '
+          'as they stand',
+        );
+      }
     } finally {
       _waitingForFieldWork = false;
+      // The scope's owner is an ancestor, so it is still alive while we are.
+      if (mounted) waiting?.value = false;
     }
     return mounted;
   }
@@ -2117,11 +2151,17 @@ class _FrappeFormBuilderState extends State<FrappeFormBuilder>
     if (_pendingFieldWork.isBusy) {
       unawaited(
         _waitForFieldWork().then((proceed) {
-          if (proceed) _handleSubmit();
+          // Straight to the save: work still running after the bound must
+          // not start another wait.
+          if (proceed) _submitFieldsAsTheyStand();
         }),
       );
       return;
     }
+    _submitFieldsAsTheyStand();
+  }
+
+  void _submitFieldsAsTheyStand() {
     final state = _formKey.currentState;
     if (state == null) return;
 

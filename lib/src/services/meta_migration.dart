@@ -64,7 +64,7 @@ class MetaMigration {
         final exists = await _columnExists(txn, tableName, af.name);
         if (exists) continue;
         await txn.execute(
-          'ALTER TABLE $tableName ADD COLUMN ${af.name} ${af.sqlType}',
+          'ALTER TABLE $tableName ADD COLUMN "${af.name}" ${af.sqlType}',
         );
         debugPrint(
           'MetaMigration[$tableName] added column ${af.name} ${af.sqlType}',

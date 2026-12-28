@@ -237,6 +237,81 @@ void main() {
     },
   );
 
+  test('resolveConflict pullAndOverwriteLocal: the waiting submit is gone '
+      'before the edit that holds it is closed', () async {
+    final dao = _DaoSeesClose(db);
+    final id = await dao.insertPending(
+      doctype: 'Customer',
+      mobileUuid: 'u-conflict',
+      operation: OutboxOperation.update,
+    );
+    await dao.markConflict(id, errorMessage: 'mismatch');
+    final submitId = await dao.insertPending(
+      doctype: 'Customer',
+      mobileUuid: 'u-conflict',
+      operation: OutboxOperation.submit,
+    );
+    await dao.markBlocked(submitId, reason: 'waits for the edit');
+
+    await SyncController(
+      outboxDao: dao,
+      notifier: SyncStateNotifier(),
+      runPull: () async => <String>{},
+      runPullForDoctypes: (_) async {},
+      runPush: () async {},
+      fetchSingleDoc: noopFetch,
+      applySingleDoc: noopApply,
+      resolveServerName: (dt, uuid) async => 'CUST-1',
+    ).resolveConflict(
+      outboxId: id,
+      action: ConflictAction.pullAndOverwriteLocal,
+    );
+
+    expect(dao.queuedAtClose, [OutboxOperation.update]);
+  });
+
+  for (final serverName in ['CUST-1', null]) {
+    test('resolveConflict pullAndOverwriteLocal: a submit waiting behind the '
+        'discarded edit is dropped, another document\'s is not '
+        '(server name: $serverName)', () async {
+      final id = await outbox.insertPending(
+        doctype: 'Customer',
+        mobileUuid: 'u-conflict',
+        operation: serverName == null
+            ? OutboxOperation.insert
+            : OutboxOperation.update,
+      );
+      await outbox.markConflict(id, errorMessage: 'mismatch');
+      for (final uuid in ['u-conflict', 'u-other']) {
+        final submitId = await outbox.insertPending(
+          doctype: 'Customer',
+          mobileUuid: uuid,
+          operation: OutboxOperation.submit,
+        );
+        await outbox.markBlocked(submitId, reason: 'waits for the edit');
+      }
+
+      final ctrl = SyncController(
+        outboxDao: outbox,
+        notifier: SyncStateNotifier(),
+        runPull: () async => <String>{},
+        runPullForDoctypes: (_) async {},
+        runPush: () async {},
+        fetchSingleDoc: noopFetch,
+        applySingleDoc: noopApply,
+        resolveServerName: (dt, uuid) async => serverName,
+      );
+      await ctrl.resolveConflict(
+        outboxId: id,
+        action: ConflictAction.pullAndOverwriteLocal,
+      );
+
+      final left = await outbox.findByState(OutboxState.blocked);
+      expect([for (final r in left) r.mobileUuid], ['u-other']);
+      expect(await db.query('outbox'), hasLength(1));
+    });
+  }
+
   test(
     'resolveConflict pullAndOverwriteLocal: fetch failure leaves row in conflict',
     () async {
@@ -445,6 +520,41 @@ void main() {
     expect(errs.map((r) => r.id).toSet(), {idF, idC, idB});
   });
 
+  test('pendingErrors lists the refused save before the submit that waits for '
+      'it', () async {
+    final refused = await outbox.insertPending(
+      doctype: 'X',
+      mobileUuid: 'u',
+      operation: OutboxOperation.update,
+    );
+    await outbox.markPaused(
+      refused,
+      errorCode: ErrorCode.VALIDATION,
+      errorMessage: 'Title is wrong',
+    );
+    final waiting = await outbox.insertPending(
+      doctype: 'X',
+      mobileUuid: 'u',
+      operation: OutboxOperation.submit,
+    );
+    await outbox.markBlocked(waiting, reason: 'waits for the save');
+
+    final ctrl = SyncController(
+      outboxDao: outbox,
+      notifier: SyncStateNotifier(),
+      runPull: () async => <String>{},
+      runPullForDoctypes: (_) async {},
+      runPush: () async {},
+      fetchSingleDoc: noopFetch,
+      applySingleDoc: noopApply,
+    );
+    // The document list shows the first one.
+    expect(
+      [for (final r in await ctrl.pendingErrors()) r.id],
+      [refused, waiting],
+    );
+  });
+
   test(
     'SIG-2: syncNow re-pulls deferred doctypes after push completes',
     () async {
@@ -512,4 +622,21 @@ void main() {
     expect(emitted, [true, false]);
     await sub.cancel();
   });
+}
+
+/// Notes what is still queued at the moment a row is closed. A push can start
+/// right then, or the app can be stopped.
+class _DaoSeesClose extends OutboxDao {
+  _DaoSeesClose(super.db) : _db = db;
+  final DatabaseExecutor _db;
+  List<OutboxOperation>? queuedAtClose;
+
+  @override
+  Future<void> markDone(int id, {required String serverName}) async {
+    queuedAtClose = [
+      for (final r in await _db.query('outbox', orderBy: 'id'))
+        OutboxOperation.values.firstWhere((o) => o.wireName == r['operation']),
+    ];
+    await super.markDone(id, serverName: serverName);
+  }
 }

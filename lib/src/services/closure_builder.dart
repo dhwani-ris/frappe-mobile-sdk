@@ -18,11 +18,16 @@ class ClosureBuilder {
   /// concurrently. [metaConcurrency] caps in-flight requests — kept small
   /// (4) to stay friendly to low-end mobile CPUs and avoid saturating
   /// HTTP/1.1 connection pools.
+  ///
+  /// A Link to a doctype in [skipLinkedDoctypes] is not followed. Entry points
+  /// and child tables are always included, also when they are listed there.
   static Future<ClosureResult> build({
     required List<String> entryPoints,
     required MetaFetcher metaFetcher,
     int metaConcurrency = 4,
+    Set<String> skipLinkedDoctypes = const {},
   }) async {
+    final skipped = skipLinkedDoctypes.difference(entryPoints.toSet());
     final outgoingByDt = <String, DepGraph>{};
     final tierMap = <String, int>{};
     final incoming = <String, List<DepEdge>>{};
@@ -98,6 +103,7 @@ class ClosureBuilder {
             );
             continue;
           }
+          if (_isSkipped(e, skipped)) continue;
           incoming
               .putIfAbsent(e.targetDoctype, () => [])
               .add(
@@ -125,7 +131,9 @@ class ClosureBuilder {
         outgoing: entry.value.outgoing
             .where(
               (e) =>
-                  e.targetDoctype != DependencyGraphBuilder.dynamicLinkSentinel,
+                  e.targetDoctype !=
+                      DependencyGraphBuilder.dynamicLinkSentinel &&
+                  !_isSkipped(e, skipped),
             )
             .toList(),
         incoming: incoming[entry.key] ?? const [],
@@ -147,6 +155,9 @@ class ClosureBuilder {
       warnings: warnings,
     );
   }
+
+  static bool _isSkipped(DepEdge edge, Set<String> skipped) =>
+      edge.kind == DepEdgeKind.link && skipped.contains(edge.targetDoctype);
 }
 
 class _QueueItem {

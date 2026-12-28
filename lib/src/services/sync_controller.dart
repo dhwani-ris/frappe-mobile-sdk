@@ -232,8 +232,10 @@ class SyncController {
     return [
       ...await outboxDao.findByState(OutboxState.failed),
       ...await outboxDao.findByState(OutboxState.conflict),
-      ...await outboxDao.findByState(OutboxState.blocked),
       ...await outboxDao.findByState(OutboxState.paused),
+      // Last: such a row only waits for another one, and the document list
+      // shows the first row of a document.
+      ...await outboxDao.findByState(OutboxState.blocked),
     ];
   }
 
@@ -308,17 +310,28 @@ class SyncController {
             );
           }
         }
+        await _dropWaitingDocstatusChange(row);
         await outboxDao.markDone(outboxId, serverName: '');
         return;
       }
       final snapshot = await fetchSingleDoc(row.doctype, serverName);
       await applySingleDoc(row.doctype, snapshot);
+      await _dropWaitingDocstatusChange(row);
       await outboxDao.markDone(outboxId, serverName: serverName);
     } else {
       await outboxDao.resetToPending(outboxId);
       await runPush();
     }
   }
+
+  /// The submit queued with a discarded edit belongs to it. Left in the queue,
+  /// it would submit the server's copy, which the user did not ask for. Called
+  /// before the edit is closed, because only that row holds the submit back.
+  Future<void> _dropWaitingDocstatusChange(OutboxRow row) =>
+      outboxDao.cancelWaitingDocstatusChange(
+        doctype: row.doctype,
+        mobileUuid: row.mobileUuid,
+      );
 
   /// Confirms the cascade plan produced by [previewDeleteCascade] and
   /// resets the root row to pending so the push engine retries the

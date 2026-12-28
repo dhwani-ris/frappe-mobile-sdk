@@ -20,6 +20,7 @@ import '../database/daos/outbox_dao.dart';
 import '../database/daos/media_cache_dao.dart';
 import '../database/daos/pending_attachment_dao.dart';
 import '../models/outbox_row.dart';
+import '../models/unsynced_work.dart';
 import '../sync/payload_serializer.dart';
 import '../sync/pull_apply.dart';
 import 'local_writer.dart';
@@ -110,14 +111,14 @@ class OfflineRepository {
   ///     table schema (the save path already self-heals via
   ///     [reconcileParentTableForMeta], but the pull path relies on this).
   ///
-  /// NOTE: `_childMetasByParent` is keyed by the PARENT doctype, so refreshing
-  /// a CHILD doctype alone does not evict the parent's cached child-meta set —
-  /// it stays until the parent is refreshed. This only affects the pull path's
-  /// [_resolveChildMetas] cache; the save path rebuilds child metas via
-  /// [_loadMeta] (evicted above), so saves are unaffected.
+  /// A refreshed CHILD doctype also evicts every parent that holds it, because
+  /// `_childMetasByParent` keeps the child's meta under the parent's name.
   void invalidateMetaCacheFor(String doctype) {
     _metaCache.remove(doctype);
-    _childMetasByParent.remove(doctype);
+    _childMetasByParent.removeWhere(
+      (parent, byField) =>
+          parent == doctype || byField.values.any((c) => c.doctype == doctype),
+    );
     _ensuredTables.remove(normalizeDoctypeTableName(doctype));
   }
 
@@ -189,10 +190,11 @@ class OfflineRepository {
               name: 'OfflineRepository',
             );
           }
-        } else if (!isChild) {
+        } else if (isChild) {
+          await _reconcileChildTableSchema(doctype, tableName, meta);
+        } else {
           // Heal an existing parent table whose meta has evolved (e.g. a new
-          // title_field whose `__norm` column never got ALTER-added). Child
-          // tables don't carry `__norm` columns, so skip them here.
+          // title_field whose `__norm` column never got ALTER-added).
           await _reconcileParentTableSchema(doctype, tableName, meta);
         }
         _ensuredTables.add(tableName);
@@ -387,7 +389,7 @@ class OfflineRepository {
           'OfflineRepository.getDirtyDocuments: doctype_meta scan failed '
           '— $e\n$st',
         );
-        return const [];
+        rethrow;
       }
     }
     if (tableByDoctype.isEmpty) return const [];
@@ -415,7 +417,7 @@ class OfflineRepository {
         'OfflineRepository.getDirtyDocuments: sqlite_master scan failed '
         '— $e\n$st',
       );
-      return const [];
+      rethrow;
     }
 
     // `\b` guards against false positives on a hypothetical `*_sync_status*`
@@ -455,9 +457,41 @@ class OfflineRepository {
           'OfflineRepository.getDirtyDocuments: query failed for $dt '
           '— $e\n$st',
         );
+        rethrow;
       }
     }
     return out;
+  }
+
+  /// Everything that exists only on this device: documents the server has not
+  /// accepted and attachments that have not uploaded.
+  ///
+  /// Reads the outbox as well as the `docs__*` tables, so queued work is found
+  /// even when its row is missing or offline mode was switched off meanwhile.
+  /// Throws when the database cannot be read: an unknown amount of unsynced
+  /// work must not look like none.
+  Future<UnsyncedWork> unsyncedWork() async {
+    final db = _database.rawDatabase;
+    final uuidsByDoctype = <String, Set<String>>{};
+    for (final doc in await getDirtyDocuments()) {
+      (uuidsByDoctype[doc.doctype] ??= {}).add(doc.localId);
+    }
+    final queued = await db.query(
+      'outbox',
+      distinct: true,
+      columns: ['doctype', 'mobile_uuid'],
+      where: 'state != ?',
+      whereArgs: [OutboxState.done.wireName],
+    );
+    for (final row in queued) {
+      (uuidsByDoctype[row['doctype'] as String] ??= {}).add(
+        row['mobile_uuid'] as String,
+      );
+    }
+    return UnsyncedWork(
+      documents: uuidsByDoctype.map((dt, uuids) => MapEntry(dt, uuids.length)),
+      attachments: await PendingAttachmentDao(db).countUnresolved(),
+    );
   }
 
   // ===== Phase 4: Offline-first save surface =====
@@ -524,7 +558,7 @@ class OfflineRepository {
         : _uuid.v4();
     final dataWithUuid = <String, dynamic>{...data, 'mobile_uuid': mobileUuid};
 
-    // Pre-resolve metas and the existing row BEFORE opening the write txn.
+    // Pre-resolve metas BEFORE opening the write txn.
     // Anything that queries via the outer Database while a txn is active
     // deadlocks (sqflite serializes ops through one queue, and the txn
     // holds it).
@@ -583,69 +617,81 @@ class OfflineRepository {
     // does its own PRAGMA + ALTER on rawDatabase and would deadlock inside
     // a transaction.
     await reconcileParentTableForMeta(doctype, tableName, parentMeta);
-
-    Map<String, Object?>? existing;
-    try {
-      final rows = await _database.rawDatabase.query(
-        tableName,
-        where: 'mobile_uuid = ?',
-        whereArgs: [mobileUuid],
-        limit: 1,
+    // Same for the child tables: LocalWriter drops a value whose column is
+    // missing rather than fail the save.
+    for (final e in childMetasByDoctype.entries) {
+      await _reconcileChildTableSchema(
+        e.key,
+        normalizeDoctypeTableName(e.key),
+        e.value,
       );
-      existing = rows.isEmpty ? null : rows.first;
-    } on DatabaseException catch (e, st) {
-      // Per-doctype table not provisioned yet — proceed with INSERT.
-      sdkLog(
-        'OfflineRepository.saveDocument: existing-row probe failed for '
-        '$doctype/$mobileUuid (table likely missing) — $e\n$st',
-      );
-      existing = null;
-    }
-
-    final op = (existing == null || existing['server_name'] == null)
-        ? OutboxOperation.insert
-        : OutboxOperation.update;
-
-    String? pushBase;
-    if (existing != null) {
-      final preserved = existing['push_base_payload'] as String?;
-      if (preserved != null) {
-        // Don't overwrite a base captured by an earlier edit (Invariant 6).
-        pushBase = preserved;
-      } else {
-        pushBase = jsonEncode(
-          PayloadSerializer.serializeForBase(existing, parentMeta),
-        );
-      }
-    }
-
-    final existingServerName = existing?['server_name'] as String?;
-
-    // Carry Frappe's audit fields forward. LocalWriter's insert is
-    // `ConflictAlgorithm.replace`, so any column it doesn't emit is reset to
-    // NULL — and the form payload has no reason to round-trip `owner` /
-    // `creation` / `modified_by`. Without this, editing a previously-pulled
-    // doc would blank its `owner` and drop the row out of any `owner = <me>`
-    // filtered list. Values come only from the row already on disk (i.e. from
-    // the server, or from this device's own earlier save). Safe to read off
-    // `existing` because `reconcileParentTableForMeta` above has already added
-    // the columns.
-    //
-    // `modified_by` is deliberately EXCLUDED when the writer has a session
-    // user: this save's author is the current user, not whoever last touched
-    // the row, and carrying the stale value forward would win over the
-    // writer's stamp (highest precedence is `data`). With no session user we
-    // fall through to the old carry-forward so the on-disk value is preserved
-    // exactly as before.
-    final stampedBy = _localWriter.currentSessionUserId;
-    for (final col in serverAuditColumnNames) {
-      if (dataWithUuid.containsKey(col)) continue;
-      if (col == 'modified_by' && stampedBy != null) continue;
-      final v = existing?[col];
-      if (v != null) dataWithUuid[col] = v;
     }
 
     await _database.rawDatabase.transaction((txn) async {
+      // Read in the same transaction as the write. A push that finishes in
+      // between would be undone: the row would lose its server name, and the
+      // next push would create the document a second time.
+      Map<String, Object?>? existing;
+      try {
+        final rows = await txn.query(
+          tableName,
+          where: 'mobile_uuid = ?',
+          whereArgs: [mobileUuid],
+          limit: 1,
+        );
+        existing = rows.isEmpty ? null : rows.first;
+      } on DatabaseException catch (e, st) {
+        // Per-doctype table not provisioned yet — proceed with INSERT.
+        sdkLog(
+          'OfflineRepository.saveDocument: existing-row probe failed for '
+          '$doctype/$mobileUuid (table likely missing) — $e\n$st',
+        );
+        existing = null;
+      }
+
+      final op = (existing == null || existing['server_name'] == null)
+          ? OutboxOperation.insert
+          : OutboxOperation.update;
+
+      String? pushBase;
+      if (existing != null) {
+        final preserved = existing['push_base_payload'] as String?;
+        if (preserved != null) {
+          // Don't overwrite a base captured by an earlier edit (Invariant 6).
+          pushBase = preserved;
+        } else {
+          pushBase = jsonEncode(
+            await PayloadSerializer.snapshotForBase(txn, existing, parentMeta),
+          );
+        }
+      }
+
+      final existingServerName = existing?['server_name'] as String?;
+
+      // Carry Frappe's audit fields forward. LocalWriter's insert is
+      // `ConflictAlgorithm.replace`, so any column it doesn't emit is reset to
+      // NULL — and the form payload has no reason to round-trip `owner` /
+      // `creation` / `modified_by`. Without this, editing a previously-pulled
+      // doc would blank its `owner` and drop the row out of any `owner = <me>`
+      // filtered list. Values come only from the row already on disk (i.e. from
+      // the server, or from this device's own earlier save). Safe to read off
+      // `existing` because `reconcileParentTableForMeta` above has already added
+      // the columns.
+      //
+      // `modified_by` is deliberately EXCLUDED when the writer has a session
+      // user: this save's author is the current user, not whoever last touched
+      // the row, and carrying the stale value forward would win over the
+      // writer's stamp (highest precedence is `data`). With no session user we
+      // fall through to the old carry-forward so the on-disk value is preserved
+      // exactly as before.
+      final stampedBy = _localWriter.currentSessionUserId;
+      for (final col in serverAuditColumnNames) {
+        if (dataWithUuid.containsKey(col)) continue;
+        if (col == 'modified_by' && stampedBy != null) continue;
+        final v = existing?[col];
+        if (v != null) dataWithUuid[col] = v;
+      }
+
       await _localWriter.writeParentInTxn(
         txn: txn,
         parentDoctype: doctype,
@@ -657,6 +703,18 @@ class OfflineRepository {
         parentMeta: parentMeta,
         childMetasByDoctype: childMetasByDoctype,
       );
+      // The write above replaces the row. Keep the record of an earlier create
+      // attempt: it may have reached the server, and the next push has to ask
+      // before it creates the document again.
+      final attempts = existing?['sync_attempts'] as int? ?? 0;
+      if (op == OutboxOperation.insert && attempts > 0) {
+        await txn.update(
+          tableName,
+          <String, Object?>{'sync_attempts': attempts},
+          where: 'mobile_uuid = ?',
+          whereArgs: [mobileUuid],
+        );
+      }
 
       await OutboxDao(
         txn,
@@ -779,13 +837,14 @@ class OfflineRepository {
     final parentMeta = await _loadMeta(doctype);
 
     await _database.rawDatabase.transaction((txn) async {
+      final tableName = normalizeDoctypeTableName(doctype);
       final result = await OutboxDao(txn).recordSave(
         doctype: doctype,
         mobileUuid: mobileUuid,
         operation: OutboxOperation.delete,
+        mayBeOnServer: await _mayBeOnServer(txn, tableName, mobileUuid),
       );
 
-      final tableName = normalizeDoctypeTableName(doctype);
       if (result == RecordSaveResult.cancelledLocally) {
         // Pending INSERT cancelled; server never knew about this doc.
         // Any queued attachments are orphans — without this cleanup the
@@ -867,6 +926,31 @@ class OfflineRepository {
     });
   }
 
+  /// True when a push of this document was started. The server may then have
+  /// it, also when the create ended with an error or without a reply. A pull
+  /// that has found it since stores its name.
+  Future<bool> _mayBeOnServer(
+    Transaction txn,
+    String tableName,
+    String mobileUuid,
+  ) async {
+    try {
+      final rows = await txn.query(
+        tableName,
+        columns: ['server_name', 'sync_attempts'],
+        where: 'mobile_uuid = ?',
+        whereArgs: [mobileUuid],
+        limit: 1,
+      );
+      if (rows.isEmpty) return false;
+      return (rows.first['server_name'] as String? ?? '').isNotEmpty ||
+          (rows.first['sync_attempts'] as int? ?? 0) > 0;
+    } on DatabaseException catch (e) {
+      if (!_isBenignSchemaAbsence(e)) rethrow;
+      return false;
+    }
+  }
+
   /// Applies a server-pulled snapshot via PullApply (which respects
   /// local sync_status — dirty/failed/conflict/blocked/deleted rows are
   /// skipped). Single source of truth for "the server says this doc
@@ -879,6 +963,44 @@ class OfflineRepository {
     await applyServerPage(doctype: doctype, rows: [data]);
   }
 
+  /// Replaces the local copy of a document, also one with unsent edits, by the
+  /// server's [data]. For a user who gives up their edit in a conflict.
+  /// The files queued with that edit go too.
+  Future<void> replaceWithServerDocument({
+    required String doctype,
+    required Map<String, dynamic> data,
+  }) => _applyServerRows(
+    doctype,
+    [data],
+    // In the same transaction as the copy, so that the edit is not lost when
+    // that cannot be stored.
+    around: (txn, tableName, apply) async {
+      final rows = await txn.query(
+        tableName,
+        columns: ['mobile_uuid'],
+        where: 'server_name = ?',
+        whereArgs: [data['name']],
+        limit: 1,
+      );
+      if (rows.isEmpty) return apply();
+      final uuid = rows.first['mobile_uuid'] as String;
+      await txn.update(
+        tableName,
+        <String, Object?>{
+          'sync_status': 'synced',
+          'sync_error': null,
+          'error_code': null,
+          'push_base_payload': null,
+        },
+        where: 'mobile_uuid = ?',
+        whereArgs: [uuid],
+      );
+      await apply();
+      // Last: a rollback does not bring the files back.
+      await PendingAttachmentDao(txn).deleteForTopParent(uuid);
+    },
+  );
+
   /// Applies a page of server-pulled snapshots via PullApply.
   /// Used by SyncService to batch apply a whole page of data.
   Future<void> applyServerPage({
@@ -887,7 +1009,20 @@ class OfflineRepository {
     bool isInitialSync = false,
   }) async {
     if (rows.isEmpty) return;
+    await _applyServerRows(doctype, rows, isInitialSync: isInitialSync);
+  }
 
+  Future<void> _applyServerRows(
+    String doctype,
+    List<Map<String, dynamic>> rows, {
+    bool isInitialSync = false,
+    Future<void> Function(
+      Transaction txn,
+      String tableName,
+      Future<void> Function() apply,
+    )?
+    around,
+  }) async {
     final meta = await _loadMeta(doctype);
     if (meta == null) {
       // Meta absent means the DocType schema was never synced — we cannot
@@ -903,14 +1038,17 @@ class OfflineRepository {
     final tableName = normalizeDoctypeTableName(doctype);
     await _ensurePerDoctypeTable(doctype, tableName, meta);
     final childMetas = await _resolveChildMetas(doctype, meta);
-    await PullApply.applyPage(
-      db: _database.rawDatabase,
-      parentMeta: meta,
-      parentTable: tableName,
-      childMetasByFieldname: childMetas,
-      rows: rows,
-      isInitialSync: isInitialSync,
-    );
+    await _database.rawDatabase.transaction((txn) async {
+      Future<void> apply() => PullApply.applyPageInTxn(
+        txn: txn,
+        parentMeta: meta,
+        parentTable: tableName,
+        childMetasByFieldname: childMetas,
+        rows: rows,
+        isInitialSync: isInitialSync,
+      );
+      await (around == null ? apply() : around(txn, tableName, apply));
+    });
   }
 
   /// Runs a list of DDL statements inside a single SQLite transaction.
@@ -995,6 +1133,8 @@ class OfflineRepository {
           await _executeDDL(
             buildChildSchemaDDL(childMeta, tableName: childTable),
           );
+        } else {
+          await _reconcileChildTableSchema(childDoctype, childTable, childMeta);
         }
         _ensuredTables.add(childTable);
       }
@@ -1060,6 +1200,9 @@ class OfflineRepository {
   /// then iterates meta-T2 (now refreshed) and crashes on
   /// `no such column`.
   ///
+  /// A child doctype ([DocTypeMeta.isTable]) is reconciled as a child table:
+  /// its own fields only, none of the parent's audit columns.
+  ///
   /// No-op if the table doesn't exist yet — the create path runs
   /// elsewhere ([ensureSchemaForClosure] / [_ensurePerDoctypeTable]).
   /// Bypasses [_ensuredTables] on purpose so re-entrant callers (e.g.
@@ -1072,7 +1215,60 @@ class OfflineRepository {
   ) async {
     final db = _database.rawDatabase;
     if (!await sqliteTableExists(db, tableName)) return;
-    await _reconcileParentTableSchema(doctype, tableName, meta);
+    if (meta.isTable) {
+      await _reconcileChildTableSchema(doctype, tableName, meta);
+    } else {
+      await _reconcileParentTableSchema(doctype, tableName, meta);
+    }
+  }
+
+  /// Child tables hold no audit, sync or `__norm` columns (`child_schema.dart`),
+  /// so only the meta's own fields are compared.
+  Future<void> _reconcileChildTableSchema(
+    String doctype,
+    String tableName,
+    DocTypeMeta meta,
+  ) async {
+    final db = _database.rawDatabase;
+    final actual = <String>{
+      for (final r in await db.rawQuery('PRAGMA table_info($tableName)'))
+        if (r['name'] case final String n) n,
+    };
+    if (actual.isEmpty) return;
+    final addedFields = <AddedField>[];
+    final addedIsLocal = <String>[];
+    final seen = <String>{...systemChildColumnNames};
+    for (final f in meta.fields) {
+      final name = f.fieldname;
+      if (name == null || !seen.add(name)) continue;
+      final sqlType = sqliteColumnTypeFor(f.fieldtype);
+      if (sqlType == null) continue;
+      if (!actual.contains(name)) {
+        addedFields.add(AddedField(name: name, sqlType: sqlType));
+      }
+      if (isLinkFieldType(f.fieldtype) &&
+          !actual.contains('${name}__is_local')) {
+        addedIsLocal.add(name);
+      }
+    }
+    if (addedFields.isEmpty && addedIsLocal.isEmpty) return;
+    try {
+      await MetaMigration.apply(
+        db,
+        MetaDiff(
+          doctype: doctype,
+          addedFields: addedFields,
+          removedFields: const [],
+          typeChanged: const [],
+          addedIsLocalFor: addedIsLocal,
+          addedNormFor: const [],
+          indexesToDrop: const [],
+        ),
+        tableName: tableName,
+      );
+    } catch (e, st) {
+      sdkLog('child table schema reconcile failed for $doctype — $e\n$st');
+    }
   }
 
   Future<void> _reconcileParentTableSchema(

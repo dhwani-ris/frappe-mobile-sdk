@@ -160,6 +160,120 @@ void main() {
     expect(t.headline, 'Dependency CUST-1 not yet pushed');
   });
 
+  test(
+    'blocked: the headline is the reason, without the names for the log',
+    () {
+      String headline(String message) => humanizeOutboxError(
+        _row(state: OutboxState.blocked, errorMessage: message),
+      ).headline;
+      expect(
+        headline(
+          'BlockedByUpstream field=photo target=File/a b.jpg '
+          '— a b.jpg (photo) — too large',
+        ),
+        'a b.jpg (photo) — too large',
+      );
+      expect(
+        headline('BlockedByUpstream field=customer target=Customer/7f3e'),
+        'Waiting for a related record to sync',
+      );
+    },
+  );
+
+  group('technical text never becomes the headline', () {
+    OutboxErrorText text(
+      String message, {
+      OutboxState state = OutboxState.failed,
+      ErrorCode? code,
+    }) => humanizeOutboxError(
+      _row(state: state, errorCode: code, errorMessage: message),
+    );
+
+    const closed =
+        'ClientException: Connection closed before full header was received, '
+        'uri=https://example.com/api/resource/Task/T-1';
+    const tooLarge =
+        'ApiException: 413 Request Entity Too Large. (Status: 413) '
+        'Details: <!doctype html>\n<html lang=en>\n<title>413</title>';
+
+    test('a lost connection, with or without an error code', () {
+      for (final code in [ErrorCode.NETWORK, ErrorCode.TIMEOUT, null]) {
+        expect(text(closed, code: code).headline, 'Could not reach the server');
+      }
+    });
+
+    test(
+      'a lost connection explains itself and keeps the text for support',
+      () {
+        final detail = text(closed, code: ErrorCode.NETWORK).detail;
+        expect(detail, startsWith('The device could not connect long enough'));
+        expect(detail, contains(closed));
+      },
+    );
+
+    test('a lost connection while a file was uploading', () {
+      expect(
+        text(
+          'BlockedByUpstream field=photo target=File/a.jpg — a.jpg (photo) — '
+          'NetworkException: Upload failed: $closed',
+          state: OutboxState.blocked,
+        ).headline,
+        'a.jpg (photo) — Could not reach the server',
+      );
+    });
+
+    test('a file the server refused for its size', () {
+      expect(
+        text(
+          'BlockedByUpstream field=photo target=File/a (1).jpg — '
+          'a (1).jpg (photo) — $tooLarge',
+          state: OutboxState.blocked,
+        ).headline,
+        'a (1).jpg (photo) — Too large for the server',
+      );
+      expect(text(tooLarge).headline, 'Too large for the server');
+    });
+
+    test('an HTML error page falls back to the text for the error code', () {
+      expect(
+        text(
+          'ApiException: <html><body>Bad gateway</body></html> (Status: 502) '
+          'Details: <html>',
+          code: ErrorCode.NETWORK,
+        ).headline,
+        'Could not reach the server',
+      );
+      expect(
+        text(
+          'BlockedByUpstream field=photo target=File/a.jpg — a.jpg (photo) — '
+          'ApiException: <html> (Status: 500) Details: <html>',
+          state: OutboxState.blocked,
+        ).headline,
+        'a.jpg (photo) — Could not be uploaded',
+      );
+    });
+
+    test('a message written for the user stays as it is', () {
+      expect(
+        text(
+          'NetworkException: No internet connection',
+          code: ErrorCode.NETWORK,
+        ).headline,
+        'No internet connection',
+      );
+      expect(
+        text(
+          'ApiException: Village is not active (Status: 409) Details: {a: b}',
+        ).headline,
+        'Village is not active',
+      );
+      expect(
+        text('Rate must be < 5 and > 1', code: ErrorCode.VALIDATION).headline,
+        'Rate must be < 5 and > 1',
+      );
+    });
+  });
+
   test('conflict + non-empty raw uses the server line', () {
     final t = humanizeOutboxError(
       _row(

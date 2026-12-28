@@ -64,7 +64,7 @@ class ThreeWayMerge {
       final b = base[k];
       final o = ours.containsKey(k) ? ours[k] : b;
       final t = theirs.containsKey(k) ? theirs[k] : b;
-      final localChanged = !_eq(o, b);
+      final localChanged = !deepEquals(o, b);
       out[k] = localChanged ? o : t;
     }
     return out;
@@ -74,13 +74,13 @@ class ThreeWayMerge {
   /// and `Map`, which would treat every decoded-JSON list/map field as
   /// locally-changed and silently discard server updates (PR#36 round-2
   /// H7). Scalars still use `==`; container types recurse.
-  static bool _eq(Object? a, Object? b) {
+  static bool deepEquals(Object? a, Object? b) {
     if (identical(a, b)) return true;
     if (a == null || b == null) return false;
     if (a is List && b is List) {
       if (a.length != b.length) return false;
       for (var i = 0; i < a.length; i++) {
-        if (!_eq(a[i], b[i])) return false;
+        if (!deepEquals(a[i], b[i])) return false;
       }
       return true;
     }
@@ -88,7 +88,7 @@ class ThreeWayMerge {
       if (a.length != b.length) return false;
       for (final k in a.keys) {
         if (!b.containsKey(k)) return false;
-        if (!_eq(a[k], b[k])) return false;
+        if (!deepEquals(a[k], b[k])) return false;
       }
       return true;
     }

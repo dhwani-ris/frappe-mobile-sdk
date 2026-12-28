@@ -169,14 +169,33 @@ class RestHelper {
     );
   }
 
-  /// Performs a POST request.
-  Future<dynamic> post(String endpoint, {dynamic body}) async {
-    return _request('POST', endpoint, body: body);
+  /// Performs a POST request. [timeout] overrides [requestTimeout] for it.
+  Future<dynamic> post(
+    String endpoint, {
+    dynamic body,
+    Duration? timeout,
+  }) async {
+    return _request('POST', endpoint, body: body, timeout: timeout);
   }
 
+  /// Sends a read as a POST, for one whose parameters do not fit in a URL. It
+  /// changes nothing on the server, so it is tried again like a GET.
+  Future<dynamic> postRead(String endpoint, {dynamic body}) =>
+      _request('POST', endpoint, body: body, isRead: true);
+
   /// Performs a POST request without auth headers.
-  Future<dynamic> postPublic(String endpoint, {dynamic body}) async {
-    return _request('POST', endpoint, body: body, includeAuth: false);
+  Future<dynamic> postPublic(
+    String endpoint, {
+    dynamic body,
+    Duration? timeout,
+  }) async {
+    return _request(
+      'POST',
+      endpoint,
+      body: body,
+      includeAuth: false,
+      timeout: timeout,
+    );
   }
 
   /// Performs a PUT request.
@@ -197,7 +216,9 @@ class RestHelper {
     bool includeAuth = true,
     Duration? timeout,
     int? maxRetries,
+    bool? isRead,
   }) async {
+    final canRepeat = isRead ?? method == 'GET';
     var uri = Uri.parse('$baseUrl$endpoint');
     if (queryParams != null) {
       uri = uri.replace(
@@ -301,7 +322,7 @@ class RestHelper {
         }
         rethrow;
       } on SocketException catch (e) {
-        if (method == 'GET' && attempts < effectiveMaxAttempts - 1) {
+        if (canRepeat && attempts < effectiveMaxAttempts - 1) {
           attempts++;
           await Future.delayed(retryBackoffDelay(attempts));
           continue;
@@ -314,7 +335,7 @@ class RestHelper {
         }
         throw NetworkException('No internet connection');
       } on TimeoutException {
-        if (method == 'GET' && attempts < effectiveMaxAttempts - 1) {
+        if (canRepeat && attempts < effectiveMaxAttempts - 1) {
           attempts++;
           await Future.delayed(retryBackoffDelay(attempts));
           continue;
@@ -414,30 +435,37 @@ class RestHelper {
   }
 
   /// Calls a Frappe API method (e.g. frappe.client.get_list).
+  ///
+  /// [timeout] overrides [requestTimeout] for this call, for a method that is
+  /// known to take longer, or one the user should not wait for. It limits the
+  /// wait on the device only: the server may still finish the work after it.
+  /// A GET is tried up to three times, and each try gets the full [timeout].
   Future<dynamic> call(
     String method, {
     Map<String, dynamic>? args,
     String httpMethod = 'POST',
+    Duration? timeout,
   }) async {
     final endpoint = '/api/method/$method';
     if (httpMethod.toUpperCase() == 'GET') {
-      return get(endpoint, queryParams: args);
+      return get(endpoint, queryParams: args, timeout: timeout);
     } else {
-      return post(endpoint, body: args);
+      return post(endpoint, body: args, timeout: timeout);
     }
   }
 
-  /// Calls a Frappe API method without auth headers.
+  /// Calls a Frappe API method without auth headers. [timeout] as in [call].
   Future<dynamic> callPublic(
     String method, {
     Map<String, dynamic>? args,
     String httpMethod = 'POST',
+    Duration? timeout,
   }) async {
     final endpoint = '/api/method/$method';
     if (httpMethod.toUpperCase() == 'GET') {
-      return getPublic(endpoint, queryParams: args);
+      return getPublic(endpoint, queryParams: args, timeout: timeout);
     } else {
-      return postPublic(endpoint, body: args);
+      return postPublic(endpoint, body: args, timeout: timeout);
     }
   }
 

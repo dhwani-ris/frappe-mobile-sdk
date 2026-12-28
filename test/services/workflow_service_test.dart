@@ -184,6 +184,40 @@ void main() {
       expect(out['name'], 'LA-001');
     });
 
+    test('returns the document out of the {"message": ...} envelope', () async {
+      final http = _ScriptedHttp({
+        'apply_workflow': _ok({
+          'message': {
+            'doctype': 'Leave Application',
+            'name': 'LA-001',
+            'workflow_state': 'Approved',
+          },
+        }),
+      });
+      final client = FrappeClient('http://localhost', httpClient: http.build());
+
+      final out = await WorkflowService(
+        client,
+      ).applyWorkflow('Leave Application', 'LA-001', 'Approve');
+      expect(out, {
+        'doctype': 'Leave Application',
+        'name': 'LA-001',
+        'workflow_state': 'Approved',
+      });
+    });
+
+    test('does not throw when the server returns no document', () async {
+      final http = _ScriptedHttp({
+        'apply_workflow': _ok({'message': null}),
+      });
+      final client = FrappeClient('http://localhost', httpClient: http.build());
+
+      final out = await WorkflowService(
+        client,
+      ).applyWorkflow('Leave Application', 'LA-001', 'Approve');
+      expect(out.containsKey('doctype'), isFalse);
+    });
+
     test('sends doctype + name + action', () async {
       final http = _ScriptedHttp({
         'apply_workflow': _ok({'name': 'LA-001'}),

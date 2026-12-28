@@ -149,6 +149,11 @@ class DuplicateEntryError extends PushError {
   String toString() => message;
 }
 
+/// True for an answer from the gateway, or from a server that is busy or
+/// restarting. It says nothing about the record.
+bool isGatewayStatus(int? status) =>
+    const {429, 502, 503, 504}.contains(status);
+
 /// Generic server-side rejection. Subtype derived from Frappe's
 /// `exc_type` JSON field when present, falling back to HTTP status.
 class ServerRejection extends PushError {
@@ -196,17 +201,25 @@ class ServerRejection extends PushError {
     return 'ServerRejection status=$status';
   }
 
+  /// Frappe's `exc_type`, or null when the body is not its error JSON.
+  String? get _excType {
+    try {
+      return (jsonDecode(rawBody) as Map<String, dynamic>?)?['exc_type']
+          as String?;
+    } catch (e, st) {
+      debugPrint('ServerRejection: jsonDecode failed — $e\n$st');
+      return null;
+    }
+  }
+
+  /// Frappe says the document does not exist. A bare 404 may come from a proxy
+  /// or a wrong address, and proves nothing about the document.
+  bool get isMissingDocument =>
+      status == 404 && _excType == 'DoesNotExistError';
+
   @override
   ErrorCode toErrorCode() {
-    Map<String, dynamic>? body;
-    try {
-      body = jsonDecode(rawBody) as Map<String, dynamic>?;
-    } catch (e, st) {
-      debugPrint('ServerRejection.toErrorCode: jsonDecode failed — $e\n$st');
-      body = null;
-    }
-    final exc = body?['exc_type'] as String?;
-    switch (exc) {
+    switch (_excType) {
       case 'PermissionError':
         return ErrorCode.PERMISSION_DENIED;
       case 'ValidationError':
@@ -220,6 +233,9 @@ class ServerRejection extends PushError {
     }
     if (status == 403) return ErrorCode.PERMISSION_DENIED;
     if (status == 417) return ErrorCode.VALIDATION;
+    // The gateway or a restarting server answered, not the application: the
+    // record was never looked at, so it is retried like a lost connection.
+    if (isGatewayStatus(status)) return ErrorCode.NETWORK;
     return ErrorCode.UNKNOWN;
   }
 }

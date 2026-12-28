@@ -416,12 +416,25 @@ void main() {
     expect(row.errorMessage, contains('INV-1'));
   });
 
-  test('blocked rows are NOT dispatched', () async {
+  test('a row blocked behind a refused file is NOT dispatched', () async {
     await db.update(
       'outbox',
       {'state': 'blocked'},
       where: 'id=?',
       whereArgs: [1],
+    );
+    final photos = PendingAttachmentDao(db);
+    await photos.markRejected(
+      await photos.enqueue(
+        parentDoctype: 'Customer',
+        parentUuid: 'u-c-1',
+        parentFieldname: 'customer_name',
+        topParentUuid: 'u-c-1',
+        topParentDoctype: 'Customer',
+        localPath: '/nowhere/a.jpg',
+        fileName: 'a.jpg',
+      ),
+      errorMessage: 'too large',
     );
     var called = false;
     final engine = buildEngine(

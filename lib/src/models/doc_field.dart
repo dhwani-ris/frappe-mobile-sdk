@@ -58,6 +58,23 @@ class DocField {
       frappe_json.parseBool(rawData?['set_only_once']) ||
       frappe_json.parseBool(rawData?['setOnlyOnce']);
 
+  /// Frappe `fetch_if_empty=1`: [fetchFrom] fills this field, and a value it
+  /// already has stays when the document is opened or saved. Choosing another
+  /// Link replaces it, as on Desk. Read from [rawData], like [setOnlyOnce].
+  bool get fetchIfEmpty =>
+      frappe_json.parseBool(rawData?['fetch_if_empty']) ||
+      frappe_json.parseBool(rawData?['fetchIfEmpty']);
+
+  /// Whether opening a document must leave [value] in this field although it
+  /// has a [fetchFrom]. The server asks `not self.get(fieldname)`, so 0 is
+  /// empty there.
+  bool keepsOnOpen(Object? value) =>
+      fetchIfEmpty &&
+      value != null &&
+      value != false &&
+      value != 0 &&
+      value.toString().trim().isNotEmpty;
+
   /// The raw docfield payload this instance was parsed from, if any.
   ///
   /// Retained so [toJson] can round-trip the Frappe docfield properties this

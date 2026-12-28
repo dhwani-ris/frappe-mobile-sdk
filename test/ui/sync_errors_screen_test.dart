@@ -21,6 +21,49 @@ OutboxRow row(
 );
 
 void main() {
+  testWidgets('a row shows readable text, not the stored exception', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SyncErrorsScreen(
+          rows: [
+            OutboxRow(
+              id: 1,
+              doctype: 'Task',
+              mobileUuid: 'uuid-1',
+              operation: OutboxOperation.update,
+              state: OutboxState.failed,
+              errorCode: ErrorCode.NETWORK,
+              retryCount: 1,
+              errorMessage:
+                  'ClientException: Connection closed before full header was '
+                  'received, uri=https://example.com/api/resource/Task/T-1',
+              createdAt: DateTime.utc(2026, 1, 1),
+            ),
+            OutboxRow(
+              id: 2,
+              doctype: 'Task',
+              mobileUuid: 'uuid-2',
+              operation: OutboxOperation.update,
+              state: OutboxState.blocked,
+              retryCount: 0,
+              createdAt: DateTime.utc(2026, 1, 1),
+            ),
+          ],
+          onRetry: (id) async {},
+          onRetryAll: () async {},
+          onStop: () async {},
+          onOpen: (row) {},
+          onViewError: (row) {},
+          retryAllRunning: false,
+        ),
+      ),
+    );
+    expect(find.text('NETWORK · Could not reach the server'), findsOneWidget);
+    expect(find.text('Waiting for a related record to sync'), findsOneWidget);
+  });
+
   testWidgets('shows grouped errors by doctype', (tester) async {
     await tester.pumpWidget(
       MaterialApp(

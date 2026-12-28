@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -131,6 +132,154 @@ void main() {
       await svc.list('Customer', orFilters: const []);
       expect(captured!.queryParameters.containsKey('or_filters'), isFalse);
     });
+  });
+
+  group('a list request that is too long for a URL', () {
+    /// Filters that make the query of `list('Customer')` [length] long.
+    List<List<dynamic>> filtersFor(int length) {
+      String query(String value) => Uri(
+        queryParameters: {
+          'doctype': 'Customer',
+          'limit_start': '0',
+          'limit_page_length': '20',
+          'filters': jsonEncode([
+            ['name', '=', value],
+          ]),
+        },
+      ).query;
+      return [
+        ['name', '=', 'x' * (length - query('').length)],
+      ];
+    }
+
+    test('starts above 2048 characters: up to there it is a GET', () async {
+      final sent = <(String, int)>[];
+      final svc = _svc(
+        MockClient((req) async {
+          sent.add((req.method, req.url.query.length));
+          return _json({
+            'message': [
+              {'name': 'C-1'},
+            ],
+          });
+        }),
+      );
+      expect(await svc.list('Customer', filters: filtersFor(2048)), [
+        {'name': 'C-1'},
+      ]);
+      expect(await svc.list('Customer', filters: filtersFor(2049)), [
+        {'name': 'C-1'},
+      ]);
+      expect(sent, [('GET', 2048), ('POST', 0)]);
+    });
+
+    test('is a POST with the same parameters', () async {
+      late http.Request sent;
+      final svc = _svc(
+        MockClient((req) async {
+          sent = req;
+          return _json({'message': []});
+        }),
+      );
+      final names = [for (var i = 0; i < 300; i++) 'CUST-$i'];
+      await svc.list(
+        'Customer',
+        fields: ['name', 'customer_name'],
+        filters: [
+          ['name', 'in', names],
+        ],
+        orFilters: [
+          ['status', '=', 'Open'],
+        ],
+        orderBy: 'modified desc',
+        limitStart: 40,
+        limitPageLength: 500,
+      );
+      expect(sent.url.path, '/api/method/frappe.client.get_list');
+      expect(jsonDecode(sent.body), {
+        'doctype': 'Customer',
+        'limit_start': 40,
+        'limit_page_length': 500,
+        'fields': '["name","customer_name"]',
+        'filters': jsonEncode([
+          ['name', 'in', names],
+        ]),
+        'or_filters': '[["status","=","Open"]]',
+        'order_by': 'modified desc',
+      });
+    });
+
+    test('is sent again when the connection drops, like a GET', () async {
+      var calls = 0;
+      final svc = _svc(
+        MockClient((_) async {
+          if (++calls == 1) throw const SocketException('dropped');
+          return _json({
+            'message': [
+              {'name': 'C-1'},
+            ],
+          });
+        }),
+      );
+      expect(await svc.list('Customer', filters: filtersFor(3000)), [
+        {'name': 'C-1'},
+      ]);
+      expect(calls, 2);
+    });
+
+    test('and fails after three tries', () async {
+      var calls = 0;
+      final svc = _svc(
+        MockClient((_) async {
+          calls++;
+          throw const SocketException('dropped');
+        }),
+      );
+      await expectLater(
+        svc.list('Customer', filters: filtersFor(3000)),
+        throwsA(isA<NetworkException>()),
+      );
+      expect(calls, 3);
+    });
+
+    test('a count with a long filter is a POST too', () async {
+      final sent = <http.Request>[];
+      final svc = _svc(
+        MockClient((req) async {
+          sent.add(req);
+          return _json({'message': 7});
+        }),
+      );
+      expect(await svc.count('Customer', filters: filtersFor(100)), 7);
+      expect(await svc.count('Customer', filters: filtersFor(3000)), 7);
+      expect([for (final r in sent) r.method], ['GET', 'POST']);
+      expect(sent.last.url.path, '/api/method/frappe.client.get_count');
+      expect(sent.last.url.hasQuery, isFalse);
+      expect(jsonDecode(sent.last.body), {
+        'doctype': 'Customer',
+        'filters': jsonEncode(filtersFor(3000)),
+      });
+    });
+
+    for (final status in [403, 417, 500]) {
+      test(
+        'an answer of the server ($status) is not asked for again',
+        () async {
+          var calls = 0;
+          final svc = _svc(
+            MockClient((_) async {
+              calls++;
+              return _json({'exc_type': 'SomeError'}, status);
+            }),
+          );
+          await expectLater(
+            svc.list('Customer', filters: filtersFor(3000)),
+            throwsA(isA<FrappeException>()),
+          );
+          expect(calls, 1);
+        },
+      );
+    }
   });
 
   group('count', () {

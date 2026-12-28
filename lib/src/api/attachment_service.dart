@@ -1,7 +1,9 @@
 // Copyright (c) 2026, Bhushan Barbuddhe and contributors
 // For license information, please see license.txt
 
+import 'dart:async';
 import 'dart:io';
+
 import 'package:path/path.dart' as p;
 import '../utils/image_downscale.dart';
 import 'rest_helper.dart';
@@ -30,6 +32,32 @@ class AttachmentService {
   final RestHelper _restHelper;
 
   AttachmentService(this._restHelper);
+
+  /// The last upload under each file name, while one is running.
+  static final Map<String, Future<void>> _running = {};
+
+  /// Frappe's `upload_file` (frappe/handler.py) buffers an upload in a temporary
+  /// file that is named after the file. Two uploads of different files under one
+  /// name, at the same time, overwrite each other: one fails with a 500, or a
+  /// record gets the other one's picture. So uploads with the same name wait for
+  /// each other; others don't. This covers the uploads of this device only.
+  static Future<T> _oneAtATime<T>(
+    String fileName,
+    Future<T> Function() upload,
+  ) async {
+    final before = _running[fileName];
+    final done = Completer<void>();
+    _running[fileName] = done.future;
+    try {
+      await before;
+      return await upload();
+    } finally {
+      done.complete();
+      if (identical(_running[fileName], done.future)) {
+        unawaited(_running.remove(fileName));
+      }
+    }
+  }
 
   Future<Map<String, dynamic>> uploadFile(
     File file, {
@@ -77,16 +105,19 @@ class AttachmentService {
       fields['file_name'] = fileName;
     }
 
-    final response = await _restHelper.uploadFile(
-      '/api/method/upload_file',
-      'file',
-      file,
-      fields: fields,
-      // The multipart part name is what Frappe ultimately stores: it overwrites
-      // form_dict.file_name whenever a file part is present. Staged files are
-      // named <uuid><ext>, so without this every upload lands server-side as an
-      // opaque uuid regardless of what the user picked.
-      filename: fileName,
+    final response = await _oneAtATime(
+      fileName ?? p.basename(file.path),
+      () => _restHelper.uploadFile(
+        '/api/method/upload_file',
+        'file',
+        file,
+        fields: fields,
+        // The multipart part name is what Frappe ultimately stores: it
+        // overwrites form_dict.file_name whenever a file part is present. Staged
+        // files are named <uuid><ext>, so without this every upload lands
+        // server-side as an opaque uuid regardless of what the user picked.
+        filename: fileName,
+      ),
     );
 
     return unwrapMessage<Map<String, dynamic>>(response);
