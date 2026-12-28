@@ -140,6 +140,22 @@ void main() {
     },
   );
 
+  test('a record deleted while the save before its submit is on its way is '
+      'not submitted', () async {
+    await save('second', docstatus: 1);
+    final answer = fx.onSend;
+    fx.onSend = (method, payload, name) async {
+      if (method == 'PUT') {
+        await fx.repo.deleteDocument(doctype: 'Visit', mobileUuid: uuid);
+      }
+      return answer(method, payload, name);
+    };
+    await fx.engine.runOnce();
+    await fx.engine.runOnce();
+
+    expect(sent(), ['PUT', 'DELETE']);
+  });
+
   test('a waiting submit goes by itself after an app restart', () async {
     failure = NetworkError(message: 'connection dropped');
     await save('second', docstatus: 1);

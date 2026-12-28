@@ -159,6 +159,21 @@ void main() {
     await insertRow('Customer', 'c1', 'dirty');
     await appDb.rawDatabase.close();
     await expectLater(repo.getDirtyDocuments(), throwsA(anything));
+    await expectLater(
+      repo.getDirtyDocuments(doctype: 'Customer'),
+      throwsA(anything),
+    );
+    await expectLater(repo.unsyncedWork(), throwsA(anything));
+  });
+
+  test('a doctype whose table cannot be read is not left out', () async {
+    await insertRow('Customer', 'c1', 'dirty');
+    // Looks like a table of documents to the scan, but the query on it fails.
+    await appDb.rawDatabase.execute('DROP TABLE docs__supplier');
+    await appDb.rawDatabase.execute(
+      'CREATE TABLE docs__supplier (mobile_uuid TEXT /* sync_status */)',
+    );
+    await expectLater(repo.getDirtyDocuments(), throwsA(anything));
     await expectLater(repo.unsyncedWork(), throwsA(anything));
   });
 

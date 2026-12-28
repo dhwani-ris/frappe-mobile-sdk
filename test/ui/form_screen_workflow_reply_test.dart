@@ -22,6 +22,14 @@ final _meta = DocTypeMeta(
   fields: [
     DocField(fieldname: 'title', fieldtype: 'Data', label: 'Title'),
     DocField(fieldname: 'notes', fieldtype: 'Data', label: 'Notes'),
+    DocField(fieldname: 'closed', fieldtype: 'Check', label: 'Closed'),
+    // Not shown while `closed` is off, so the form does not submit it.
+    DocField(
+      fieldname: 'approver',
+      fieldtype: 'Data',
+      label: 'Approver',
+      dependsOn: 'closed',
+    ),
     // As Frappe adds it for a workflow.
     DocField(fieldname: 'workflow_state', fieldtype: 'Data', hidden: true),
   ],
@@ -66,6 +74,8 @@ void main() {
       'modified': '2026-01-01 10:00:00.000000',
       'title': 'first',
       'notes': 'kept',
+      'closed': 0,
+      'approver': 'before',
       'workflow_state': 'Draft',
     };
     writes = [];
@@ -114,6 +124,8 @@ void main() {
             ...stored,
             'workflow_state': 'Approved',
             'notes': notesAfter,
+            // As the "Update Field" of a workflow state does.
+            'approver': 'after',
             'docstatus': docstatusAfter,
             'modified': '2026-01-01 11:00:00.000000',
           };
@@ -138,6 +150,7 @@ void main() {
   }
 
   void Function()? submit;
+  bool? edited;
 
   /// Opens the document and taps Approve.
   Future<void> approve(
@@ -161,6 +174,7 @@ void main() {
             api: client,
             mode: mode,
             registerSubmit: (t) => submit = t,
+            onFormDirtyChanged: (dirty) => edited = dirty,
           ),
         ),
       ),
@@ -279,7 +293,20 @@ void main() {
       expect(stored['title'], 'second');
       expect(stored['workflow_state'], 'Approved');
       expect(stored['notes'], 'from the server');
+      expect(stored['approver'], 'after');
       expect(await queue(tester), isEmpty);
+
+      // The saved values are what later edits are compared with.
+      await tester.enterText(find.byType(TextField).first, 'third');
+      await settle(tester);
+      expect(edited, isTrue);
+      // The reactive form leaves out `approver`, which is not shown, so there it
+      // goes on counting as edited.
+      if (mode == FormBuilderMode.legacy) {
+        await tester.enterText(find.byType(TextField).first, 'second');
+        await settle(tester);
+        expect(edited, isFalse);
+      }
     });
   }
 
@@ -365,6 +392,7 @@ void main() {
         expect(body['title'], 'second');
         expect(body['workflow_state'], 'Approved');
         expect(body['notes'], 'from the server');
+        expect(body['approver'], 'after');
         expect(body['modified'], '2026-01-01 11:00:00.000000');
       });
     }

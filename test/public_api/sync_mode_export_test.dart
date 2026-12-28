@@ -16,4 +16,14 @@ void main() {
       SyncMode.pullOnly,
     ]);
   });
+
+  test('an app can build its own logout screen', () {
+    Future<UnsyncedWork> unsynced(FrappeSDK sdk) => sdk.unsyncedWork();
+
+    expect(unsynced, isA<Function>());
+    expect(confirmLogout, isA<Function>());
+    const work = UnsyncedWork(documents: {'Task': 2}, attachments: 1);
+    expect(work.documentCount, 2);
+    expect(work.isEmpty, isFalse);
+  });
 }

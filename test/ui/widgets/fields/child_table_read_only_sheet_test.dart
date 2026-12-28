@@ -71,4 +71,31 @@ void main() {
       }
     });
   }
+
+  testWidgets("an app's own row form that ignores readOnly takes no input", (
+    tester,
+  ) async {
+    var taps = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ChildTableField(
+            field: meta.fields.single,
+            value: const [
+              {'f0': 'first value'},
+            ],
+            enabled: false,
+            getMeta: (_) async => childMeta,
+            formBuilder: (_, _, _, {registerSubmit, readOnly = false}) =>
+                TextButton(onPressed: () => taps++, child: const Text('Edit')),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(ListTile).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Edit'), warnIfMissed: false);
+    expect(taps, 0);
+  });
 }

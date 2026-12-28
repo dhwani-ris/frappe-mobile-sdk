@@ -1,5 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frappe_mobile_sdk/frappe_mobile_sdk.dart';
+import 'package:frappe_mobile_sdk/src/api/create_idempotency.dart'
+    show isResolvedExisting;
 
 /// A stand-in server that records every create it is asked to perform.
 ///
@@ -96,11 +98,14 @@ void main() {
       // so an in-flight guard alone would not catch this.
       const u = 'u-1';
       final first = await run({'qty': 1, 'mobile_uuid': u});
+      expect(isResolvedExisting(first), isFalse);
       final second = await run({'qty': 1, 'mobile_uuid': u});
 
       expect(server.creates, hasLength(1), reason: 'only one POST may land');
       expect(second['name'], first['name']);
       expect(server.lookups, [u], reason: 'the retry asks before writing');
+      // A push sends an edit made in between after such an answer.
+      expect(isResolvedExisting(second), isTrue);
     });
 
     test('a concurrent double-tap issues ONE POST', () async {
@@ -132,6 +137,7 @@ void main() {
         [u],
         reason: 'an ambiguous failure must be resolved, not reported',
       );
+      expect(isResolvedExisting(doc), isTrue);
     });
 
     test('a timeout that did NOT land still surfaces the error', () async {
@@ -408,6 +414,22 @@ void _h2Tests() {
     ).run(doctype: 'PT', data: {'mobile_uuid': 'u-417'}, create: server.create);
 
     expect(doc['name'], 'DOC-EARLIER');
+  });
+
+  test('a 417 for anything else is not looked up', () async {
+    server.failNextWith = ValidationException('Title is mandatory', {
+      'exc_type': 'MandatoryError',
+    });
+
+    await expectLater(
+      CreateIdempotencyGuard(findByMobileUuid: server.find).run(
+        doctype: 'PT',
+        data: {'mobile_uuid': 'u-418'},
+        create: server.create,
+      ),
+      throwsA(isA<ValidationException>()),
+    );
+    expect(server.lookups, isEmpty);
   });
 
   test('a 417 for another unique field is still an error', () async {

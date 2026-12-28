@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:frappe_mobile_sdk/src/api/create_idempotency.dart';
 import 'package:frappe_mobile_sdk/src/models/doc_field.dart';
 import 'package:frappe_mobile_sdk/src/models/doc_type_meta.dart';
+import 'package:frappe_mobile_sdk/src/models/outbox_row.dart';
 import 'package:frappe_mobile_sdk/src/sync/push_error.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -70,12 +71,48 @@ void main() {
       await save('second');
       answer.complete();
       await running;
+      expect((await fx.outboxRows()).single.operation, OutboxOperation.update);
       await fx.engine.runOnce();
 
       expect(sent(), [('POST', 'first', null), ('PUT', 'second', 'CUST-1')]);
       await expectSynced('second');
     },
   );
+
+  test('an edit taken back while it is on its way is taken back on the server '
+      'too, also when someone else saved the record there', () async {
+    final stored = <String, Object?>{};
+    Future<void> Function()? whileSending;
+    fx.fetch = (_, _) async => {...stored};
+    fx.onSend = (method, payload, _) async {
+      if (method == 'PUT' && payload['modified'] != stored['modified']) {
+        throw TimestampMismatchError();
+      }
+      stored.addAll({
+        ...payload,
+        'name': 'CUST-1',
+        'modified': '2026-01-01 00:00:0${fx.calls.length}',
+      });
+      final answer = {...stored};
+      await whileSending?.call();
+      return answer;
+    };
+    await save('first');
+    await fx.engine.runOnce();
+
+    await save('second');
+    whileSending = () async {
+      whileSending = null;
+      await save('first');
+      stored['modified'] = '2026-01-02 00:00:00';
+    };
+    await fx.engine.runOnce();
+    expect(stored['customer_name'], 'second');
+    await fx.engine.runOnce();
+
+    expect(stored['customer_name'], 'first');
+    await expectSynced('first');
+  });
 
   test('saved again after the answer was lost: the edit follows', () async {
     final saved = {

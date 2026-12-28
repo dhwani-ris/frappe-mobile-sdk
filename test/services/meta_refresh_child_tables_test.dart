@@ -274,6 +274,93 @@ void main() {
       expect(rows.single['remark'], 'typed offline');
     });
 
+    test('an existing child table gets the new columns when the schema is '
+        'set up again, and no parent columns', () async {
+      // A new repository each time, as after an app restart.
+      Future<void> setUpSchema(Map<String, dynamic> row) =>
+          OfflineRepository(
+            db,
+            metaFetcher: meta.getMeta,
+          ).ensureSchemaForClosure(
+            metas: {
+              'Visit': DocTypeMeta.fromJson(visitOld),
+              'Visit Row': DocTypeMeta.fromJson(row),
+            },
+            childDoctypes: {'Visit Row'},
+          );
+      await setUpSchema(rowOld);
+      final before = await columnsOf('docs__visit_row');
+
+      await setUpSchema(
+        _meta('Visit Row', [
+          _f('item'),
+          _f('remark'),
+          _f('place', 'Link', 'Place'),
+        ], isTable: true),
+      );
+
+      expect((await columnsOf('docs__visit_row')).difference(before), {
+        'remark',
+        'place',
+        'place__is_local',
+      });
+    });
+
+    test('a child table that is pulled on its own gets no parent '
+        'columns', () async {
+      final repo = OfflineRepository(db, metaFetcher: meta.getMeta);
+      await repo.ensureSchemaForClosure(
+        metas: {
+          'Visit': DocTypeMeta.fromJson(visitOld),
+          'Visit Row': DocTypeMeta.fromJson(rowOld),
+        },
+        childDoctypes: {'Visit Row'},
+      );
+      final before = await columnsOf('docs__visit_row');
+
+      await repo.reconcileParentTableForMeta(
+        'Visit Row',
+        'docs__visit_row',
+        DocTypeMeta.fromJson(rowNew),
+      );
+
+      expect((await columnsOf('docs__visit_row')).difference(before), {
+        'remark',
+      });
+    });
+
+    test('a child refreshed without its form is used by the next pull of the '
+        'form', () async {
+      final repo = OfflineRepository(db, metaFetcher: meta.getMeta);
+      meta.onMetaRefreshed = repo.invalidateMetaCacheFor;
+      await storeMeta(visitOld, isMobileForm: true);
+      await storeMeta(rowOld);
+      await repo.ensureSchemaForClosure(
+        metas: {
+          'Visit': DocTypeMeta.fromJson(visitOld),
+          'Visit Row': DocTypeMeta.fromJson(rowOld),
+        },
+        childDoctypes: {'Visit Row'},
+      );
+      bundles['Visit Row'] = [rowNew];
+      await meta.fetchAndStoreInDb('Visit Row');
+
+      await repo.applyServerDocument(
+        doctype: 'Visit',
+        serverName: 'V-1',
+        data: {
+          'name': 'V-1',
+          'modified': '2026-01-03 00:00:00',
+          'rows': [
+            {'name': 'r1', 'idx': 1, 'item': 'A', 'remark': 'from server'},
+          ],
+        },
+      );
+
+      final rows = await db.rawDatabase.query('docs__visit_row');
+      expect(rows.single['remark'], 'from server');
+    });
+
     test('a pulled value in the new child field is stored', () async {
       await storeMeta(
         visitOld,

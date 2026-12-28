@@ -1282,6 +1282,23 @@ void main() {
       expect(state.lastSyncAt, earlier);
     });
 
+    for (final (what, error) in <(String, Object)>[
+      ('a gateway', ApiException('Bad Gateway', 502)),
+      ('a busy server', ApiException('Too many requests', 429)),
+      ('an expired session', AuthException('Session expired', 401)),
+    ]) {
+      test(
+        'stays as it was when $what answers for a form definition',
+        () async {
+          final state = await pullAnswering(
+            () async => const [],
+            metaError: error,
+          );
+          expect(state.lastSyncAt, earlier);
+        },
+      );
+    }
+
     test('stays as it was when the data of a form cannot be read', () async {
       final state = await pullAnswering(
         () async => throw ValidationException('Field not permitted in query'),

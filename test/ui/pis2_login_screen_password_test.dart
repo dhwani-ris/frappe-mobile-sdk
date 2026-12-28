@@ -257,6 +257,27 @@ void main() {
       expect(_field('Password'), findsOneWidget);
     });
 
+    testWidgets("with no method enabled the app bar is the app's too", (
+      tester,
+    ) async {
+      final config = _config(password: false);
+      await _pump(
+        tester,
+        auth: _FakeAuth(),
+        config: config,
+        style: const LoginScreenStyle(title: 'My app'),
+      );
+      expect(find.widgetWithText(AppBar, 'My app'), findsOneWidget);
+
+      await _pump(
+        tester,
+        auth: _FakeAuth(),
+        config: config,
+        style: const LoginScreenStyle(showAppBar: false),
+      );
+      expect(find.byType(AppBar), findsNothing);
+    });
+
     testWidgets('custom style overrides the icon size and title style', (
       tester,
     ) async {

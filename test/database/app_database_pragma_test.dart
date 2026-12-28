@@ -62,6 +62,13 @@ void main() {
     },
   );
 
+  test('a database whose execute refuses a statement that returns a row, as '
+      'on Android, is opened', () async {
+    await AppDatabaseTestSeam.runOnConfigure(_AndroidDatabase(db));
+    final result = await db.rawQuery('PRAGMA mmap_size');
+    expect(result.first.values.first, equals(268435456));
+  });
+
   test('_onConfigure sets temp_store=MEMORY (2)', () async {
     await AppDatabaseTestSeam.runOnConfigure(db);
     final result = await db.rawQuery('PRAGMA temp_store');
@@ -85,4 +92,28 @@ void main() {
       expect(syncResult.first.values.first, equals(1));
     },
   );
+}
+
+/// [execute] as Android has it: `SQLiteDatabase.execSQL` throws for a statement
+/// that returns a row. The FFI database accepts such a statement.
+class _AndroidDatabase implements Database {
+  _AndroidDatabase(this._db);
+
+  final Database _db;
+
+  @override
+  Future<void> execute(String sql, [List<Object?>? arguments]) async {
+    if ((await _db.rawQuery(sql, arguments)).isNotEmpty) {
+      throw StateError('Queries can be performed using rawQuery only: $sql');
+    }
+  }
+
+  @override
+  Future<List<Map<String, Object?>>> rawQuery(
+    String sql, [
+    List<Object?>? arguments,
+  ]) => _db.rawQuery(sql, arguments);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

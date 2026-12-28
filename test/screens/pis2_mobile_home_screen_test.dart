@@ -361,7 +361,11 @@ void main() {
   });
 
   group('logout with unsynced work', () {
-    Future<List<int>> openLogout(WidgetTester tester, FrappeSDK sdk) async {
+    Future<List<int>> openLogout(
+      WidgetTester tester,
+      FrappeSDK sdk, {
+      Future<void> Function()? sync,
+    }) async {
       final loggedOut = <int>[];
       await tester.pumpWidget(
         MaterialApp(
@@ -369,12 +373,14 @@ void main() {
             sdk: sdk,
             appTitle: 'Demo',
             onLogout: () async => loggedOut.add(1),
-            onSyncPressed: () => sdk.database.rawDatabase.update(
-              normalizeDoctypeTableName('Task'),
-              {'sync_status': 'synced'},
-              where: 'mobile_uuid = ?',
-              whereArgs: ['u0'],
-            ),
+            onSyncPressed:
+                sync ??
+                () => sdk.database.rawDatabase.update(
+                  normalizeDoctypeTableName('Task'),
+                  {'sync_status': 'synced'},
+                  where: 'mobile_uuid = ?',
+                  whereArgs: ['u0'],
+                ),
           ),
         ),
       );
@@ -415,6 +421,24 @@ void main() {
       expect(find.textContaining('1 unsynced records'), findsOneWidget);
     });
 
+    testWidgets('a sync that fails says so, and the question comes back', (
+      tester,
+    ) async {
+      final sdk = (await tester.runAsync(() => _sdk(dirty: 2)))!;
+      await openLogout(
+        tester,
+        sdk,
+        sync: () async => throw StateError('no connection'),
+      );
+      await tester.tap(find.text('Sync now'));
+      final message = find.textContaining('no connection');
+      await _settle(tester, until: () => message.evaluate().isNotEmpty);
+      // The first dialog has to be gone before the second one is counted.
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(message, findsOneWidget);
+      expect(find.textContaining('2 unsynced records'), findsOneWidget);
+    });
+
     testWidgets('discarding needs LOGOUT typed', (tester) async {
       final sdk = (await tester.runAsync(() => _sdk(dirty: 2)))!;
       final loggedOut = await openLogout(tester, sdk);
@@ -444,10 +468,12 @@ void main() {
       }))!;
       await openLogout(tester, sdk);
       expect(find.textContaining("1 files haven't"), findsOneWidget);
+      expect(find.textContaining('unsynced records'), findsNothing);
       await tester.tap(find.text('Log out anyway'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.text('Lose 1 files not uploaded?'), findsOneWidget);
+      expect(find.textContaining('Files not uploaded: 1'), findsOneWidget);
     });
 
     testWidgets('an unreadable database is not treated as nothing to lose', (
@@ -464,6 +490,10 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.text('Lose any unsynced records?'), findsOneWidget);
+      expect(
+        find.textContaining('of unsynced records could not be read'),
+        findsOneWidget,
+      );
     });
   });
 

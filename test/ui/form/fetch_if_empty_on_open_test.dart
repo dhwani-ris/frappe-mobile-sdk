@@ -144,6 +144,19 @@ void main() {
         expect(data['phone'], '111');
         expect('${data['days']}', '30');
       });
+
+      testWidgets('choosing another Link replaces the value', (tester) async {
+        await open(tester, const {'customer': 'CUST-1', 'phone': '999'});
+        await tester.enterText(
+          find.byKey(const ValueKey('link_text_customer')),
+          'CUST-2',
+        );
+        await tester.pumpAndSettle();
+        submit();
+        await tester.pumpAndSettle();
+        expect(saved['customer'], 'CUST-2');
+        expect(saved['phone'], '111');
+      });
     });
   }
 

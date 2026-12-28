@@ -50,6 +50,10 @@ class OfflinePushFixture {
     return OfflinePushFixture._(db, byName, repo);
   }
 
+  /// Whether the server refuses a second create with the same `mobile_uuid`.
+  /// Set it before the first use of [engine].
+  bool serverHasDedupHook = true;
+
   late final OutboxDao outbox = OutboxDao(db.rawDatabase);
 
   late final PushEngine engine = newEngine();
@@ -62,7 +66,9 @@ class OfflinePushFixture {
     metaDao: db.doctypeMetaDao,
     pool: ConcurrencyPool(maxConcurrent: 2),
     notifier: SyncStateNotifier(),
-    idempotencyStrategy: IdempotencyStrategy(serverHasDedupHook: true),
+    idempotencyStrategy: IdempotencyStrategy(
+      serverHasDedupHook: serverHasDedupHook,
+    ),
     metaResolver: (d) async => metas[d]!,
     childMetaResolver: (d) async => metas[d]!,
     resolveServerName: (_, _) async => null,

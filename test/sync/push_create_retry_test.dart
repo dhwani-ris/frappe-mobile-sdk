@@ -38,14 +38,16 @@ void main() {
     'modified': '2026-01-0${fx.calls.length} 00:00:00',
   };
 
-  setUp(() async {
-    fx = await OfflinePushFixture.create([visit]);
+  Future<void> connect(DocTypeMeta meta) async {
+    fx = await OfflinePushFixture.create([meta]);
     stored = null;
     fx.lookupByUuid = (_, uuid) async =>
         stored?['mobile_uuid'] == uuid ? {'name': 'V-1'} : null;
     fx.fetch = (_, _) async => stored!;
     fx.onSend = (_, payload, _) async => store(payload);
-  });
+  }
+
+  setUp(() => connect(visit));
 
   Future<String> save(String title, {String? uuid, String note = ''}) =>
       fx.repo.saveDocument(
@@ -188,28 +190,79 @@ void main() {
     expect(await fx.outboxRows(), isEmpty);
   });
 
-  test('the earlier create lands after the lookup and before the second one: '
-      'the edit follows as an update', () async {
-    fx.onSend = (_, _, _) async => throw TimeoutError(message: 'no reply');
-    final uuid = await save('typo');
-    await fx.engine.runOnce();
-    await save('corrected', uuid: uuid);
-    fx.calls.clear();
+  // The lookup finds nothing, then the server commits the first version. These
+  // are the ways in which it answers the second create.
+  for (final (what, dedupHook, autoname, answer)
+      in <(String, bool, String?, Map<String, dynamic> Function())>[
+        (
+          'the create guard returns the record',
+          true,
+          null,
+          () => asResolvedExisting({'name': 'V-1', 'title': 'typo'}),
+        ),
+        (
+          'the server refuses a duplicate and names it',
+          true,
+          null,
+          () => throw DuplicateEntryError(existingName: 'V-1'),
+        ),
+        (
+          'the server refuses a duplicate without a name',
+          true,
+          null,
+          () => throw DuplicateEntryError(),
+        ),
+        (
+          'the server refuses a duplicate of a record named by its uuid',
+          true,
+          'field:mobile_uuid',
+          () => throw DuplicateEntryError(),
+        ),
+        (
+          'the reply is lost again',
+          false,
+          null,
+          () => throw TimeoutError(message: 'no reply'),
+        ),
+      ]) {
+    test('the earlier create lands after the lookup and before the second one: '
+        'the edit follows as an update ($what)', () async {
+      await connect(
+        DocTypeMeta(name: 'Visit', autoname: autoname, fields: visit.fields),
+      );
+      fx.serverHasDedupHook = dedupHook;
+      fx.onSend = (_, _, _) async => throw TimeoutError(message: 'no reply');
+      final uuid = await save('typo');
+      await fx.engine.runOnce();
+      await save('corrected', uuid: uuid);
+      fx.calls.clear();
 
-    // The lookup finds nothing, then the server commits the first version and
-    // the create guard answers the second create with it.
-    fx.onSend = (method, payload, _) async {
-      if (method == 'PUT') return store(payload);
-      store({...payload, 'title': 'typo'});
-      return asResolvedExisting(stored!);
+      fx.onSend = (method, payload, _) async {
+        if (method == 'PUT') return store(payload);
+        store({...payload, 'title': 'typo'});
+        return answer();
+      };
+      await fx.engine.runOnce();
+      await fx.engine.runOnce();
+
+      expect(fx.calls.map((c) => c.$1), ['POST', 'PUT']);
+      expect(stored!['title'], 'corrected');
+      expect((await fx.row('docs__visit', uuid))['sync_status'], 'synced');
+      expect(await fx.outboxRows(), isEmpty);
+    });
+  }
+
+  test('a first create does not ask the server first', () async {
+    var lookups = 0;
+    fx.lookupByUuid = (_, _) async {
+      lookups++;
+      return null;
     };
-    await fx.engine.runOnce();
+    await save('first');
     await fx.engine.runOnce();
 
-    expect(fx.calls.map((c) => c.$1), ['POST', 'PUT']);
-    expect(stored!['title'], 'corrected');
-    expect((await fx.row('docs__visit', uuid))['sync_status'], 'synced');
-    expect(await fx.outboxRows(), isEmpty);
+    expect(fx.calls.map((c) => c.$1), ['POST']);
+    expect(lookups, 0);
   });
 
   test(
@@ -342,6 +395,8 @@ void main() {
       );
       final row = (await fx.outboxRows()).single;
       await fx.outbox.markBlocked(row.id, reason: 'too large');
+      await fx.outbox.requeueRetryable();
+      expect((await fx.outboxRows()).single.state, OutboxState.blocked);
       await fx.engine.runOnce();
       expect(fx.calls, isEmpty);
       expect((await fx.outboxRows()).single.state, OutboxState.blocked);

@@ -270,42 +270,47 @@ void main() {
     expect(dao.queuedAtClose, [OutboxOperation.update]);
   });
 
-  test('resolveConflict pullAndOverwriteLocal: a submit waiting behind the '
-      'discarded edit is dropped, another document\'s is not', () async {
-    final id = await outbox.insertPending(
-      doctype: 'Customer',
-      mobileUuid: 'u-conflict',
-      operation: OutboxOperation.update,
-    );
-    await outbox.markConflict(id, errorMessage: 'mismatch');
-    for (final uuid in ['u-conflict', 'u-other']) {
-      final submitId = await outbox.insertPending(
+  for (final serverName in ['CUST-1', null]) {
+    test('resolveConflict pullAndOverwriteLocal: a submit waiting behind the '
+        'discarded edit is dropped, another document\'s is not '
+        '(server name: $serverName)', () async {
+      final id = await outbox.insertPending(
         doctype: 'Customer',
-        mobileUuid: uuid,
-        operation: OutboxOperation.submit,
+        mobileUuid: 'u-conflict',
+        operation: serverName == null
+            ? OutboxOperation.insert
+            : OutboxOperation.update,
       );
-      await outbox.markBlocked(submitId, reason: 'waits for the edit');
-    }
+      await outbox.markConflict(id, errorMessage: 'mismatch');
+      for (final uuid in ['u-conflict', 'u-other']) {
+        final submitId = await outbox.insertPending(
+          doctype: 'Customer',
+          mobileUuid: uuid,
+          operation: OutboxOperation.submit,
+        );
+        await outbox.markBlocked(submitId, reason: 'waits for the edit');
+      }
 
-    final ctrl = SyncController(
-      outboxDao: outbox,
-      notifier: SyncStateNotifier(),
-      runPull: () async => <String>{},
-      runPullForDoctypes: (_) async {},
-      runPush: () async {},
-      fetchSingleDoc: noopFetch,
-      applySingleDoc: noopApply,
-      resolveServerName: (dt, uuid) async => 'CUST-1',
-    );
-    await ctrl.resolveConflict(
-      outboxId: id,
-      action: ConflictAction.pullAndOverwriteLocal,
-    );
+      final ctrl = SyncController(
+        outboxDao: outbox,
+        notifier: SyncStateNotifier(),
+        runPull: () async => <String>{},
+        runPullForDoctypes: (_) async {},
+        runPush: () async {},
+        fetchSingleDoc: noopFetch,
+        applySingleDoc: noopApply,
+        resolveServerName: (dt, uuid) async => serverName,
+      );
+      await ctrl.resolveConflict(
+        outboxId: id,
+        action: ConflictAction.pullAndOverwriteLocal,
+      );
 
-    final left = await outbox.findByState(OutboxState.blocked);
-    expect([for (final r in left) r.mobileUuid], ['u-other']);
-    expect(await db.query('outbox'), hasLength(1));
-  });
+      final left = await outbox.findByState(OutboxState.blocked);
+      expect([for (final r in left) r.mobileUuid], ['u-other']);
+      expect(await db.query('outbox'), hasLength(1));
+    });
+  }
 
   test(
     'resolveConflict pullAndOverwriteLocal: fetch failure leaves row in conflict',

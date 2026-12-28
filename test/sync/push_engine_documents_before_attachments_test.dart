@@ -236,6 +236,21 @@ void main() {
   });
 
   test(
+    'a document saved while an attachment waits is sent before it',
+    () async {
+      server.uploadFails = true;
+      await save('v1', {'title': 'A', 'photo': file('a.jpg')});
+      await engine().runOnce();
+      await save('v2', {'title': 'B'});
+
+      server.uploadFails = false;
+      server.log.clear();
+      await engine().runOnce();
+      expect(server.log, ['POST B', 'upload a.jpg', 'PUT V-1']);
+    },
+  );
+
+  test(
     'edits made on the server while an attachment waited are kept',
     () async {
       server.uploadFails = true;
@@ -765,6 +780,15 @@ void main() {
     test('the document is about to be submitted', () async {
       await save('v1', {'title': 'A', 'photo': file('a.jpg'), 'docstatus': 1});
       await engine().runOnce();
+      expect(server.log, ['upload a.jpg', 'POST A', 'SUBMIT V-1']);
+    });
+
+    test('the document is about to be submitted and a payload transformer '
+        'leaves that out', () async {
+      await save('v1', {'title': 'A', 'photo': file('a.jpg'), 'docstatus': 1});
+      await engine(
+        transformer: (_, p, _) => {...p}..remove('docstatus'),
+      ).runOnce();
       expect(server.log, ['upload a.jpg', 'POST A', 'SUBMIT V-1']);
     });
 
