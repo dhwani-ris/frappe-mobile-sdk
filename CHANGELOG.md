@@ -65,8 +65,8 @@ Nothing was removed, and no signature changed in a way that stops an app from co
 - **Child rows could change their order on the server**, because rows were numbered from 0 and Frappe gives the first two the same position.
 - **Editing a child row emptied the values that the row's form does not show.** They are kept, as Desk does. ([#166])
 - **A read-only child row could not be scrolled, and its attachments could not be opened.** ([#192])
-- **Deleting a record whose create got no answer left it on the server.** The delete now looks the record up first and deletes it there. When the server does not have it, nothing is sent.
-- **"Discard local edits" in a sync conflict did nothing.** `ConflictAction.pullAndOverwriteLocal` fetched the server's copy but did not store it, because the record still counted as edited. The server's copy now replaces the edit and the files queued with it.
+- **Deleting a record whose create got no answer left it on the server.** The delete now looks the record up first and deletes it there. When the server does not have it, nothing is sent, and the create is not tried again. When the server refuses to say, the delete stays in the queue with the reason.
+- **"Discard local edits" in a sync conflict did nothing.** `ConflictAction.pullAndOverwriteLocal` fetched the server's copy but did not store it, because the record still counted as edited. The server's copy now replaces the edit and the files queued with it. When the device cannot store that copy, the edit and its files stay.
 - **Deleting a record that the server no longer has stayed in the queue for ever.** It now counts as done. ([#184])
 - **A record edited and submitted offline could be submitted without the edit.** When the edit was refused or got no answer, the submit still went, the server submitted its old copy, and the edit could never be saved. A submit or cancel now waits until the save before it has arrived. A submit that waits is dropped when the user deletes the record or takes the server's copy.
 - **A record submitted offline whose create the server refused could not be corrected in `FormScreen`.** It was read-only. It can now be edited for as long as the create is refused. A record that the server already has stays read-only, because the device cannot tell whether it was submitted there.
@@ -79,14 +79,21 @@ Nothing was removed, and no signature changed in a way that stops an app from co
   - When the reply is not this document, the form shows an error and leaves the local copy as it is.
   - An edit saved after the action builds on the returned document, not on the one from before it.
 - **Saving again in `FormScreen` in online mode could lose the edit or fail.**
-  - When the answer to a create was lost, the next save was told that the record exists and showed "Saved successfully", but what the user had changed since was not sent. It is now sent as an update. A save without a change sends nothing, because a user may be allowed to create a record but not to change it.
+  - When the answer to a create was lost, the next save was told that the record exists and showed "Saved successfully", but what the user had changed since was not sent. It is now sent as an update. When the user has changed nothing on the same open screen, no update is sent, because a user may be allowed to create a record but not to change it. After a restart the form cannot tell what the user changed, so it sends each value that differs from the server's.
   - A second save on the same open screen was refused when the record had a `modified`, and without one it did not clear a field that the first save had filled. The form now builds on the document that the server returned to the first save, and does not send back a value that the server has changed.
+  - When the host showed another document in the same `FormScreen` before the server had answered, the answer was stored as that document.
+  - A `FormScreen` with a `syncService`, as `DocumentListScreen` and `MobileHomeScreen` open it, had both problems in online mode, because it saved in another way. It now saves like one without. As before, such a save leaves a submittable record a draft and keeps no copy on the device.
+  - A row added to a child table was sent without its server name by the next save on the same screen, so the server deleted the row and made a new one.
+  - A save counted as failed when the server had stored the record but the device could not store its copy.
   - A record is read-only on the screen once the save has submitted it.
 - **The reactive form (`FormBuilderMode.reactive`) kept old values:**
   - after a workflow action, so the next save sent the old values and the old state back;
   - when a host gave the same `FormScreen` another document, so a save wrote the first document's values into the second.
+  - When a host gives it newer data of the same document while the user is typing, the next save now takes the new values of the fields that the user has not changed.
 - **Opening the local database no longer depends on `execute` accepting a statement that returns a row.** `PRAGMA mmap_size` answers with the new size. SQLCipher on Android refuses such a statement in `execute`, so an app that opened its database encrypted could not start. It is now sent as a query.
 - **Opening a record replaced a stored value with the fetched one on a field with "Fetch if Empty".** The stored value now stays, as in Desk, also behind a Link that is fetched itself.
+- **A list or a count with many fields or a long filter could fail with a 403.** Some CDNs refuse a long URL. `DoctypeService.list` and `count` now send the request as a POST when its query string is longer than 2,048 characters. It is tried again like a GET when the connection drops.
+- **A Link value taken from the server in a merge could hold the record back for ever**, when the device's own value was a record that had not been sent yet.
 - Sync errors are shown as readable text, not as a raw exception or an HTML page.
 
 ## [2.0.0-beta.5] - 2026-10-24
